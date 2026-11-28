@@ -41,6 +41,7 @@ type Conn struct {
 	identity  transport.Identity
 	writeSlot chan struct{}
 	lastPong  atomic.Int64 // unix nanos; 0 = none yet
+	lastRecv  atomic.Int64 // latest inbound pong, ping, or binary payload activity from peer
 	lastIO    atomic.Int64 // latest payload progress or received control frame
 	pongMu    sync.Mutex
 	pongCh    chan struct{}
@@ -71,6 +72,7 @@ func NewConnWithKeepalive(ws *websocket.Conn, id transport.Identity, opts Keepal
 	ws.SetPongHandler(func(string) error {
 		now := time.Now().UnixNano()
 		c.lastPong.Store(now)
+		c.lastRecv.Store(now)
 		c.lastIO.Store(now)
 		c.pongMu.Lock()
 		close(c.pongCh)
@@ -80,7 +82,9 @@ func NewConnWithKeepalive(ws *websocket.Conn, id transport.Identity, opts Keepal
 	})
 	replyToPing := ws.PingHandler()
 	ws.SetPingHandler(func(data string) error {
-		c.lastIO.Store(time.Now().UnixNano())
+		now := time.Now().UnixNano()
+		c.lastRecv.Store(now)
+		c.lastIO.Store(now)
 		return replyToPing(data)
 	})
 	if opts.Disable {
@@ -162,7 +166,7 @@ func (c *Conn) Ping(ctx context.Context) error {
 	c.pongMu.Lock()
 	waitCh := c.pongCh
 	c.pongMu.Unlock()
-	beforeIO := time.Now().UnixNano()
+	beforeRecv := time.Now().UnixNano()
 
 	select {
 	case c.writeSlot <- struct{}{}:
@@ -187,7 +191,7 @@ func (c *Conn) Ping(ctx context.Context) error {
 	case <-c.closedCh:
 		return net.ErrClosed
 	case <-ctx.Done():
-		if c.lastIO.Load() >= beforeIO {
+		if c.lastRecv.Load() >= beforeRecv {
 			return nil
 		}
 		return ctx.Err()
@@ -195,9 +199,12 @@ func (c *Conn) Ping(ctx context.Context) error {
 }
 
 // LastPongAgeMs returns the age in milliseconds of the most recent Pong (or
-// most recent socket I/O if no Pong has arrived yet), or -1 if none recorded.
+// most recent inbound socket activity if no Pong has arrived yet), or -1 if none recorded.
 func (c *Conn) LastPongAgeMs() int64 {
 	if v := c.lastPong.Load(); v != 0 {
+		return max(0, time.Since(time.Unix(0, v)).Milliseconds())
+	}
+	if v := c.lastRecv.Load(); v != 0 {
 		return max(0, time.Since(time.Unix(0, v)).Milliseconds())
 	}
 	if v := c.lastIO.Load(); v != 0 {
@@ -277,7 +284,7 @@ func (c *Conn) Recv(ctx context.Context) (proto.Frame, error) {
 		if mt != websocket.BinaryMessage {
 			err = errNotBinary
 		} else {
-			data, err = io.ReadAll(activityReader{reader, &c.lastIO})
+			data, err = io.ReadAll(activityReader{reader: reader, lastIO: &c.lastIO, lastRecv: &c.lastRecv})
 		}
 	}
 	if !stop() {
@@ -296,14 +303,19 @@ func (c *Conn) Recv(ctx context.Context) (proto.Frame, error) {
 }
 
 type activityReader struct {
-	reader io.Reader
-	lastIO *atomic.Int64
+	reader   io.Reader
+	lastIO   *atomic.Int64
+	lastRecv *atomic.Int64
 }
 
 func (r activityReader) Read(p []byte) (int, error) {
 	n, err := r.reader.Read(p)
 	if n > 0 {
-		r.lastIO.Store(time.Now().UnixNano())
+		now := time.Now().UnixNano()
+		r.lastIO.Store(now)
+		if r.lastRecv != nil {
+			r.lastRecv.Store(now)
+		}
 	}
 	return n, err
 }

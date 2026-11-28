@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -150,7 +151,9 @@ func (r *Router) Upload(ctx context.Context, req UploadRequest) (TransferResult,
 				if err := r.sendFileChunk(ctx, reqID, fileproto.FileChunk{Eof: true}); err != nil {
 					return TransferResult{}, networkError(err)
 				}
-				emit(0, totalBytes, "")
+				if bytesSent == 0 {
+					emit(0, totalBytes, "")
+				}
 				break
 			}
 			if rerr != nil {
@@ -299,6 +302,10 @@ func (r *Router) Download(ctx context.Context, req DownloadRequest) (TransferRes
 						return TransferResult{}, errcode.New("sha256_mismatch", "download: checksum verification failed")
 					}
 					if err := commitDownload(ctx, tmp, req.DestPath); err != nil {
+						var typed errcode.Error
+						if errors.As(err, &typed) {
+							return TransferResult{}, typed
+						}
 						return TransferResult{}, errcode.New("write_failed", err.Error())
 					}
 					tmpPath = ""

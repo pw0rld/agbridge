@@ -25,6 +25,7 @@ func WithFileLock(path string, fn func() error) error {
 		return fmt.Errorf("state: open lock %s.lock: %w", path, err)
 	}
 	defer f.Close()
+	_ = PreserveFileOwner(f, path)
 	// Lock the separate, stable file so atomic replacement of path via rename
 	// and process termination cannot leave behind an active lock or split identity.
 	if err := lockFile(f); err != nil {
@@ -210,6 +211,7 @@ func saveJSON(path string, v any) error {
 		_ = tmp.Close()
 		return fmt.Errorf("state: chmod: %w", err)
 	}
+	_ = PreserveFileOwner(tmp, path)
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("state: close: %w", err)
 	}

@@ -394,6 +394,7 @@ func (s *TokenStore) flushLocked() error {
 		_ = tmp.Close()
 		return err
 	}
+	_ = state.PreserveFileOwner(tmp, s.path)
 	if err := tmp.Close(); err != nil {
 		return err
 	}

@@ -431,8 +431,11 @@ func runEnroll(ctx context.Context, gwURL, tokenStr, stateDir, tlsMode, serviceU
 	stateDirExplicit := stateDir != ""
 	var svcPlan daemonServicePlan
 	var svcPlanErr error
-	if role == "daemon" && startService {
+	if role == "daemon" && (startService || serviceUser != "") {
 		svcPlan, svcPlanErr = planDaemonService(os.Geteuid(), serviceUser, stateDir, stateDirExplicit, osUserLookup{})
+		if svcPlanErr != nil && serviceUser != "" && !startService {
+			return fail("service_user", svcPlanErr)
+		}
 		if svcPlanErr == nil && svcPlan.StateDir != "" {
 			stateDir = svcPlan.StateDir
 		}
@@ -513,6 +516,12 @@ func runEnroll(ctx context.Context, gwURL, tokenStr, stateDir, tlsMode, serviceU
 		if err := state.SaveDaemon(statePath, ds); err != nil {
 			report("save_state", false, err.Error(), time.Since(t0))
 			return fail("save_state", err)
+		}
+		if svcPlan.System && svcPlan.User != nil {
+			if err := chownStateTree(stateDir, svcPlan.User); err != nil {
+				report("save_state", false, err.Error(), time.Since(t0))
+				return fail("save_state", fmt.Errorf("chown %s to %s: %w", stateDir, svcPlan.User.Name, err))
+			}
 		}
 	}
 	report("save_state", true, statePath, time.Since(t0))

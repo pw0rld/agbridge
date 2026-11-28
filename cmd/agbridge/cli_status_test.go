@@ -4,12 +4,14 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/pw0rld/agbridge/internal/cliclient"
 	"github.com/pw0rld/agbridge/internal/config"
 	"github.com/pw0rld/agbridge/internal/errcode"
 )
@@ -54,14 +56,21 @@ func TestStatusSucceedsWhileExecHoldsDaemonLeaseAndFailsCleanlyOffline(t *testin
 	prev := g
 	defer func() { g = prev }()
 
-	// Launch an exec that holds the exclusive lease for ~1.5s.
+	// Launch a real cliclient.Invoke Exec call that holds the exclusive daemon
+	// lease for ~1s without reading package-global CLI flags `g` concurrently.
 	execDone := make(chan error, 1)
 	go func() {
-		execCmd := newExecCmd()
-		execCmd.SetOut(&bytes.Buffer{})
-		execCmd.SetErr(&bytes.Buffer{})
-		execCmd.SetContext(env.ctx)
-		execDone <- runExec(execCmd, []string{"/bin/sh", "-c", "sleep 1"}, tmpDir, nil, 5000, opts)
+		execCtx, cancel := context.WithTimeout(env.ctx, 5*time.Second)
+		defer cancel()
+		_, err := cliclient.Invoke(execCtx, opts, func(ctx context.Context, c *cliclient.Client) (cliclient.ExecResult, error) {
+			return c.Exec(ctx, cliclient.ExecRequest{
+				Cmd:       "/bin/sh",
+				Args:      []string{"-c", "sleep 1"},
+				Cwd:       tmpDir,
+				TimeoutMs: 5000,
+			})
+		})
+		execDone <- err
 	}()
 
 	// Wait briefly until the daemon lease is busy.

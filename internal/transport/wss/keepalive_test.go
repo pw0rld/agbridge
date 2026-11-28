@@ -218,3 +218,25 @@ func TestConnPingActiveProbe(t *testing.T) {
 		t.Fatalf("LastPongAgeMs = %d, want >= 0", age)
 	}
 }
+
+func TestConnPingNotFooledByConcurrentOutboundSend(t *testing.T) {
+	client, _, cleanup := pair(t, KeepaliveOpts{Disable: true})
+	defer cleanup()
+	stopC := driveRecv(client)
+	defer close(stopC)
+
+	// Peer reader is NOT running (simulating a blackholed/zombie peer whose TCP
+	// send buffer still accepts small local writes). A concurrent outbound Send
+	// during Ping must NOT trick Ping into returning nil!
+	probeCtx, probeCancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer probeCancel()
+
+	go func() {
+		time.Sleep(25 * time.Millisecond)
+		_ = client.Send(context.Background(), proto.Frame{Type: proto.FrameTypeRoute, ReqID: "local-buf"})
+	}()
+
+	if err := client.Ping(probeCtx); err == nil {
+		t.Fatal("Ping must time out when peer sends zero inbound frames, even if local outbound Send succeeds")
+	}
+}
