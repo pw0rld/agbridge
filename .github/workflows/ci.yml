@@ -43,10 +43,14 @@ jobs:
         with:
           go-version-file: 'go.mod'
           cache: true
+      - name: go vet (Windows)
+        run: go vet ./...
       - name: build Windows CLI
         run: go build -o agbridge.exe ./cmd/agbridge
       - name: client commands, enrollment, encrypted RPC and file transfer
         run: go test -count=1 ./cmd/agbridge -run 'Test(CLIPlatform|WindowsClient|ResolveRemotePath|BuildKnownDaemons|GlobalFlags|LoadOpts|ConfigUse|Targets|RootErrors|CallError)'
+      - name: tools and daemon cross-platform packages
+        run: go test -count=1 ./internal/tools/... ./internal/daemon/... ./internal/cliclient/...
       - name: concurrent client state updates
         run: go test -count=1 ./internal/state -run '^TestUpdateBridgePreservesConcurrentChanges$'
       - name: installer verification

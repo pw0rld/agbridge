@@ -3,6 +3,7 @@ package tools
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/pw0rld/agbridge/internal/fsproto"
@@ -31,7 +32,7 @@ func TestListDirectoryHappyPath(t *testing.T) {
 	if byName["sub"].Type != "dir" {
 		t.Errorf("sub entry wrong: %+v", byName["sub"])
 	}
-	if byName["exec.sh"].Mode&0o100 == 0 {
+	if runtime.GOOS != "windows" && byName["exec.sh"].Mode&0o100 == 0 {
 		t.Errorf("exec.sh should have exec bit: %o", byName["exec.sh"].Mode)
 	}
 }
@@ -68,7 +69,7 @@ func TestStatHappyPath(t *testing.T) {
 	if resp.Entry.Type != "file" || resp.Entry.Size != 11 {
 		t.Errorf("entry: %+v", resp.Entry)
 	}
-	if resp.Entry.Mode != 0o600 {
+	if runtime.GOOS != "windows" && resp.Entry.Mode != 0o600 {
 		t.Errorf("mode: %o", resp.Entry.Mode)
 	}
 }

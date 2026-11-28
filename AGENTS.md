@@ -40,55 +40,83 @@ Errors are always single-line JSON on stderr regardless of `--json`:
 ### Reading
 
 - `agbridge cat <path> [--offset N] [--limit N]` — pull text/binary to
-  stdout. Returns content + sha256 in `--json` mode. **10 MB inline
-  cap.** For larger files use `--offset`+`--limit` for partial reads,
-  or `agbridge get` for streaming.
+  stdout. **10 MB inline cap.** For larger files use `--offset`+`--limit`
+  for partial reads, or `agbridge get` for streaming. In `--json` mode,
+  valid UTF-8 files return `{_schema, path, size, sha256, content}` while
+  non-UTF-8 binary files return
+  `{_schema, path, size, sha256, binary: true, encoding: "base64", content_b64}`
+  (avoiding UTF-8 replacement corruption).
 - `agbridge ls <path> [-R] [--depth N]` — directory listing. Cheap.
 - `agbridge stat <path>` — single-path metadata.
-- `agbridge grep <pattern> [<path>] [--ignore-case] [--glob ...]` —
-  pure-Go content search across files. Prefer this over
-  `agbridge exec -- grep` — faster, predictable schema, no shell
-  quoting.
+- `agbridge grep <pattern> [<path>] [-F|--literal] [--ignore-case] [--glob ...] [--max-results N]` —
+  pure-Go content search across files. Treats `<pattern>` as an RE2 regex
+  by default; pass `-F` / `--literal` for fixed-string matching (safe when
+  searching metacharacters like `[`, `(`, `*`, `.`). `--glob` supports
+  `**` patterns (e.g. `**/*.go`, `src/**/test_*.py`), and search skips
+  `.git`, `.agbridge-backups`, `*.bak.*`, `node_modules`, and `vendor` by
+  default. Prefer this over `agbridge exec -- grep` — faster, predictable
+  schema, no shell quoting. In `--json` mode, returns:
+  `{_schema: 1, pattern, path, results: [{file, line, column, snippet}], total_matched, total_files_searched, truncated, duration_ms}`.
 
 ### Writing
 
 - `agbridge write <path> --content "..."` or
   `agbridge write <path> --from-file /local/path` — atomic write (temp
-  + rename). **10 MB content cap.** Use `--content` for short literal
-  text; use `--from-file` to upload bytes already on disk.
+  + rename). **10 MB content cap.** **Requires the remote parent directory
+  to exist** (returns `not_found` if missing; use `agbridge put` if you
+  need missing parent directories created automatically). Use `--content`
+  for short literal text; use `--from-file` to upload bytes already on disk.
 - `agbridge edit <path> --old "<s>" --new "<s>"` — partial edit. Daemon
-  keeps an auto-GC'd backup, so you can iterate safely.
-  `--replace-all` flips from "exactly one match" to "all occurrences".
+  stores up to 5 auto-GC'd pre-edit snapshots in a hidden per-directory
+  `.agbridge-backups/` folder (excluded from `grep`) and returns
+  `backup_path` when written, so you can iterate safely without polluting
+  the working tree. `--replace-all` flips from "exactly one match" to
+  "all occurrences".
 
 ### Transfer
 
-- `agbridge put <local> <remote> [--mode 0644]` — bridge → daemon. The
-  bytes never appear in the CLI args; only the two paths do.
+- `agbridge put <local> <remote> [--mode 0644]` — bridge → daemon.
+  **Automatically creates missing remote parent directories** (`mkdir -p`
+  semantics). The bytes never appear in the CLI args; only the two paths do.
 - `agbridge get <remote> <local>` — daemon → bridge. Streams to disk,
-  checks the size and SHA-256, and replaces the local file after validation.
-  `get` and `put` allow files up to 1 GiB.
+  checks the size and SHA-256, and replaces the local file after validation
+  (rejecting existing local directories up front). `get` and `put` allow
+  files up to 1 GiB.
 - `write` and `put` preserve the existing regular file's permission bits
-  by default. Supply an octal `--mode` to set them explicitly.
+  by default (`write` creates new files with `0600`, `put` with `0644`).
+  Supply an octal `--mode` to set them explicitly.
 
 ### Execution
 
 - `agbridge exec [--cwd PATH] [--env K=V]... [--exec-timeout MS] -- <cmd> [args...]`
   — single command, blocking, 1 MiB cap per output stream, own process
-  group, SIGKILL on timeout.
+  group, SIGKILL on timeout. Only `--env` names listed in the daemon's
+  `env_allowlist` are forwarded; filtered names are surfaced on stderr in
+  human mode and in the `dropped_env` array in `--json` mode
+  (`{_schema, stdout, stderr, exitcode, duration_ms, truncated, dropped_env?}`).
 
 Long-running servers, watchers, and port forwarding need a stateful client.
 
-### Discovery and target selection
+### Discovery, diagnostics, and target selection
 
-- `agbridge status` — quick "can I reach the gateway / handshake works?"
-  check. Prints handshake latency.
+- `agbridge status` — lightweight non-blocking gateway probe
+  (`StatusOnly`). Checks bridge authentication, target daemon online
+  status, whether the daemon currently holds an active lease (`busy`),
+  and `last_pong_age_ms` **without contending on the daemon's exclusive
+  session lease** (will not fail with `daemon_busy` while another command
+  is running).
+- `agbridge doctor` — non-destructive 5-stage HTTPS reachability and
+  certificate-pin probe (`dns_resolve`, `tcp_connect`, `tls_handshake`,
+  `cert_pin`, `http_reachable`) from local `state.json`. Supports `--json`
+  (`{_schema, ok, role, gateway, tls_mode, steps}`).
 - `agbridge targets` — list daemon targets known to local state.
 - `agbridge config use <name>` — set the default target so later calls
   can omit `-t`.
 - `agbridge caps` — show the daemon's initial working directory, exec
   configuration, environment allowlist, version, and file limit.
 - `agbridge pwd` — show the current remote working directory.
-- `agbridge cd <path>` — change the remote working directory.
+- `agbridge cd <path>` — change the remote working directory (follows
+  symlinks to directories).
 
 ## Key behaviours you should bake in
 
@@ -205,13 +233,19 @@ just ask. Don't silently pick.
 ## Things that will surprise you
 
 - **`exec` in default mode passes remote stdout/stderr through to your
-  local stdout/stderr but does NOT propagate the remote exit code.** If
-  you care about exit status, use `--json` and read the `exitcode`
-  field.
-- **Empty `grep` matches return `matches: []`, not `null`** in `--json`
-  mode — safe to iterate.
+  local stdout/stderr and ALWAYS exits `0` locally when remote
+  transport/execution completes — it does NOT propagate a non-zero remote
+  exit code.** Callers that need to check whether the remote command
+  exited `0` MUST pass `--json` and inspect the `"exitcode"` field.
+- **Empty `grep` matches return `results: []`, not `null`** in `--json`
+  mode — safe to iterate. Pass `-F` / `--literal` when searching literal
+  strings containing regex metacharacters.
+- **`write` requires the parent directory to exist (`not_found` if
+  missing), whereas `put` automatically creates missing parent
+  directories.**
 - **`edit` defaults to requiring exactly one match** of `--old`. Pass
-  `--replace-all` if the substring appears multiple times.
+  `--replace-all` if the substring appears multiple times. Backups go to
+  `.agbridge-backups/` (hidden from `grep`).
 - **`agbridge` itself is one-shot.** Every call re-dials and
   re-handshakes. There's no persistent session to manage; just call
   what you need.

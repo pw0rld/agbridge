@@ -60,9 +60,11 @@ func TestWriteFileHappy(t *testing.T) {
 	if complete.Sha256 != hex.EncodeToString(sum[:]) {
 		t.Errorf("sha256 mismatch")
 	}
-	info, _ := os.Stat(path)
-	if info.Mode().Perm() != 0o600 {
-		t.Errorf("mode: %v", info.Mode())
+	if runtime.GOOS != "windows" {
+		info, _ := os.Stat(path)
+		if info.Mode().Perm() != 0o600 {
+			t.Errorf("mode: %v", info.Mode())
+		}
 	}
 }
 

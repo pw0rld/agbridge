@@ -103,7 +103,10 @@ In PowerShell, download and run the installer (no administrator required):
 ```powershell
 Invoke-WebRequest 'https://github.com/pw0rld/agbridge/releases/latest/download/install.ps1' -OutFile "$env:TEMP\agbridge-install.ps1"
 & "$env:TEMP\agbridge-install.ps1"
+# Hosted Agbridge Cloud example (uses --tls-mode webpki):
 agbridge enroll --gateway 'wss://relay.agbridge.cloud/' --tls-mode webpki --token 'YOUR_BRIDGE_TOKEN'
+# Or for a self-hosted gateway with direct TLS cert pinning (omit --tls-mode webpki):
+# agbridge enroll --gateway 'wss://gw.example.com/' --token 'YOUR_BRIDGE_TOKEN'
 agbridge status
 agbridge ls /home
 ```
@@ -125,16 +128,20 @@ agbridge get /srv/app/result.zip '.\result.zip'
 agbridge exec --cwd /srv/app -- git status
 ```
 
-Create a **bridge** device in Cloud and use its token on Windows. Daemon
+Create a **bridge** device in Agbridge Cloud (or via `agbridge issue-token --role bridge` on your self-hosted gateway) and use its token on Windows. Daemon
 enrollment and `agbridge daemon` are unsupported on Windows.
 
 ## Quickstart
 
-If a gateway operator gives you a paste command, run it on the device
-being enrolled. It installs the binary and calls `agbridge enroll` with
-the right gateway URL and token.
+agbridge works against either the **hosted cloud relay** (`wss://relay.agbridge.cloud/`, which uses WebPKI TLS and requires no server setup) or a **self-hosted `agbridge gateway`** (`wss://gw.example.com/`). See [QUICKSTART.md](QUICKSTART.md) for the full end-to-end walkthrough.
 
-Manual enrollment uses explicit flags:
+> **Important:** Always enroll the **daemon** before enrolling a **bridge** that targets it (`POST /v1/enroll` verifies target daemons exist first).
+
+If a gateway operator gives you a paste command, run it on the device
+being enrolled. It installs the binary to `$HOME/bin/agbridge` and calls
+`"$HOME/bin/agbridge" enroll` with the right gateway URL, token, and TLS mode.
+
+Manual enrollment against a self-hosted gateway with direct TLS (default `--tls-mode pin` pins the gateway's leaf certificate):
 
 ```bash
 agbridge enroll \
@@ -145,7 +152,7 @@ agbridge status
 agbridge caps
 ```
 
-For Cloudflare or another normal WebPKI TLS frontend:
+When connecting to hosted Agbridge Cloud (`wss://relay.agbridge.cloud/`) or a self-hosted gateway behind a **TLS-terminating reverse proxy** (Cloudflare, Caddy, Nginx, AWS ALB) that presents a public CA certificate instead of the gateway's self-signed `cert.pem`, pass `--tls-mode webpki`:
 
 ```bash
 agbridge enroll \
@@ -155,13 +162,21 @@ agbridge enroll \
 ```
 
 After enrollment, tell the AI to run `agbridge` commands directly. The
-embedded helper is designed to be pasted into an AI session:
+embedded helper is designed to be pasted into an AI session, and
+[AGENTS.md](AGENTS.md) provides the complete AI assistant reference,
+JSON schemas, and recipes:
 
 ```bash
 agbridge ai-help
 ```
 
-Self-hosting operators can bootstrap the gateway with:
+Self-hosting operators can provision a Linux gateway host (binary in `/usr/local/bin/agbridge`, dedicated `agbridge` user, self-signed cert, `/etc/agbridge/gateway.yaml`, and systemd unit) in one command:
+
+```bash
+sudo bash scripts/gateway-setup.sh --domain gw.example.com
+```
+
+Or bootstrap manually with:
 
 ```yaml
 listen: 0.0.0.0:443
@@ -172,18 +187,18 @@ daemons: []
 ```
 
 ```bash
-agbridge cert gen --cn gw.example.com --out /etc/agbridge
+sudo agbridge cert gen --cn gw.example.com --out /etc/agbridge
 
-agbridge gateway \
+sudo agbridge gateway \
   --config /etc/agbridge/gateway.yaml \
   --cert /etc/agbridge/cert.pem \
   --key /etc/agbridge/key.pem
 ```
 
-Issue a daemon token with an initial working directory and optional exec capability:
+Issue a daemon token first (pass `--tls-mode webpki` as well if the gateway sits behind a TLS-terminating reverse proxy so `paste_command` includes it):
 
 ```bash
-agbridge issue-token \
+sudo agbridge issue-token \
   --config /etc/agbridge/gateway.yaml \
   --role daemon \
   --name lab01 \
@@ -191,10 +206,10 @@ agbridge issue-token \
   --exec-enabled
 ```
 
-Then issue a CLI-client token targeting that daemon:
+Enroll the daemon on the remote machine, then issue a CLI-client (`bridge`) token targeting that daemon:
 
 ```bash
-agbridge issue-token \
+sudo agbridge issue-token \
   --config /etc/agbridge/gateway.yaml \
   --role bridge \
   --name peter-laptop \
@@ -234,23 +249,31 @@ agbridge put /tmp/build.tar.gz /home/me/projects/app/build.tar.gz
 agbridge get /home/me/projects/app/result.log /tmp/result.log
 ```
 
-`write` and `put` preserve the permission bits of existing regular files by
-default. Pass an octal `--mode` to set them explicitly. New files use
-`0644` by default. Upgrade the daemon to preserve permissions on
-overwrite. An older daemon applies `0644` for a default `write` and
-`0600` for a default `put`.
+`agbridge write` **requires the remote parent directory to already exist**
+(returning `not_found` if it is missing), whereas `agbridge put`
+**automatically creates missing remote parent directories**. Both `write`
+and `put` preserve the permission bits of existing regular files by
+default; pass an octal `--mode` to set them explicitly. New files default
+to `0600` for `write` and `0644` for `put`.
 
 `get` replaces the local destination after verifying the downloaded size
 and SHA-256. It preserves an existing regular file's permission bits and
 creates new files with mode `0600` on Unix. Downloads to paths occupied by
-directories fail. For these three commands, replacing a destination
-symlink replaces the link itself.
+directories fail immediately before transfer. For these three commands,
+replacing a destination symlink replaces the link itself.
 
 Run a remote command when daemon policy enables exec:
 
 ```bash
 agbridge exec --cwd /home/me/projects/app --exec-timeout 120000 -- go test ./...
+agbridge exec --cwd /home/me/projects/app --json -- go test ./...
 ```
+
+> **Note on `agbridge exec` exit status:** `agbridge exec` exits `0`
+> locally whenever remote transport and execution complete — it **does
+> NOT** propagate a non-zero remote process exit code into the local exit
+> status. Scripts and AI callers that need to check whether the remote
+> command exited `0` **must** pass `--json` and inspect `"exitcode"`.
 
 Use `-t/--target` to override the default daemon for a single call:
 
@@ -263,21 +286,21 @@ agbridge -t lab02 cat /home/me/projects/app/README.md
 
 | Command | Purpose |
 |---|---|
-| `agbridge status` | Dial, authenticate, run E2E handshake, and report connectivity |
+| `agbridge status` | Probe gateway connectivity, bridge auth, and daemon `online`/`busy` status without taking a session lease |
 | `agbridge targets` | List daemon targets known to local state |
 | `agbridge config use <name>` | Set the default daemon target |
 | `agbridge caps` | Show daemon policy, hostname, version, working directory, and file limits |
-| `agbridge ai-help` | Print a compact AI instruction sheet |
+| `agbridge ai-help` | Print a compact AI instruction sheet (see also [AGENTS.md](AGENTS.md)) |
 | `agbridge cd <path>` | Change the working directory for relative remote paths |
 | `agbridge pwd` | Print the current remote working directory |
 | `agbridge ls [-R] [--depth N] <path>` | List directory entries |
 | `agbridge cat [--offset N] [--limit N] <path>` | Read a file to stdout |
 | `agbridge stat <path>` | Show file metadata |
-| `agbridge grep <pattern> [path]` | Search file contents |
-| `agbridge write <path>` | Write from `--content`, `--from-file`, or stdin |
-| `agbridge edit <path> --old <s> --new <s>` | Atomic find-and-replace |
-| `agbridge exec [--cwd PATH] -- <cmd> [args...]` | Run one non-interactive command |
-| `agbridge put <local> <remote>` | Upload a local file to the daemon |
+| `agbridge grep [-F\|--literal] <pattern> [path]` | Search file contents (RE2 regex by default, or literal with `-F`) |
+| `agbridge write <path>` | Write from `--content`, `--from-file`, or stdin (parent dir must exist) |
+| `agbridge edit <path> --old <s> --new <s>` | Atomic find-and-replace (backups in `.agbridge-backups/`) |
+| `agbridge exec [--cwd PATH] -- <cmd> [args...]` | Run one non-interactive command (use `--json` for remote `exitcode`) |
+| `agbridge put <local> <remote>` | Upload a local file to the daemon (auto-creates parent dirs) |
 | `agbridge get <remote> <local>` | Download a daemon file to the CLI host |
 
 Global flags:
@@ -290,7 +313,8 @@ Global flags:
 Output contract:
 
 - Success exits `0`.
-- Operational failure exits `1`.
+- Operational or transport failure exits `1`.
+- **`agbridge exec` local exit code:** `agbridge exec` exits `0` locally whenever remote transport and execution complete; it does **not** propagate a non-zero remote process exit code into the local exit status. Callers that need to check whether the remote command exited `0` MUST pass `--json` and inspect `"exitcode"`.
 - `--json` adds top-level `_schema: 1` to stdout payloads.
 - Every command failure writes exactly one JSON object to stderr:
   `{"code":"...","message":"...","retry_safe":true|false}`.
@@ -345,10 +369,11 @@ Device commands:
 | Command | Purpose |
 |---|---|
 | `agbridge enroll --gateway URL --token et_...` | Enroll a CLI client or daemon with diagnostics |
-| `agbridge daemon --state-dir DIR` | Run the remote daemon |
-| `agbridge config show` | Print local state with secrets redacted |
-| `agbridge doctor` | Probe gateway reachability from local state |
-| `agbridge logout` | Remove local state and key files |
+| `agbridge daemon [--state-dir DIR]` | Run the remote daemon (defaults to `~/.config/agbridge`) |
+| `agbridge config show` | Print local bridge or daemon state with secrets redacted |
+| `agbridge config allow-bridge <pubkey> [--strict]` | Pin a client X25519 pubkey in daemon state (and optionally enforce `e2e_mode=required`) |
+| `agbridge doctor` | Probe gateway reachability and cert pin from local state (`--json` supported) |
+| `agbridge logout` | Remove local state, lock, and key files |
 
 Helpers:
 
@@ -417,8 +442,8 @@ legacy daemon reconnects. The daemon-first order avoids this interval.
   setup and result delivery.
 - E2E session keys are scoped to one WSS connection. Each one-shot CLI
   call creates a fresh connection and fresh session.
-- Widening daemon client pubkey allowlists requires re-enrolling or
-  updating daemon state.
+- Updating daemon client pubkey allowlists (`agbridge config allow-bridge <pubkey> --strict`)
+  updates local daemon `state.json` and requires restarting the daemon to reload boot-time ACL state.
 
 ## License
 

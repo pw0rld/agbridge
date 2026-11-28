@@ -32,7 +32,19 @@ func newExecCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "exec [flags] -- <cmd> [args...]",
 		Short: "Run a command on the daemon",
-		Args:  cobra.MinimumNArgs(1),
+		Long: `Run a single non-interactive command on the target daemon.
+Use -- to separate agbridge flags from the remote command and its arguments.
+
+Exit status contract:
+  agbridge exec exits 0 locally whenever remote transport and execution
+  complete — it does NOT propagate a non-zero remote process exit code into
+  the local exit status. Callers that need to check whether the remote command
+  exited 0 MUST pass --json and inspect the "exitcode" field.
+
+Environment variables passed via --env KEY=VALUE are filtered against the
+daemon's env_allowlist; ignored variable names are reported on stderr (or in
+"dropped_env" under --json).`,
+		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			opts, err := loadOpts()
 			if err != nil {

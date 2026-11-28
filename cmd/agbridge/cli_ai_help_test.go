@@ -17,6 +17,7 @@ func TestAIHelpPrintsCheatsheet(t *testing.T) {
 	for _, want := range []string{
 		"agbridge ls",
 		"agbridge exec --",
+		"exitcode",
 		"--json",
 		"retry_safe",
 	} {
