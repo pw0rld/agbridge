@@ -3,57 +3,126 @@ package gateway
 import (
 	"context"
 	"errors"
+	"strconv"
 	"sync"
 
 	"github.com/pw0rld/agbridge/internal/proto"
 )
 
-// DaemonProxy is the gateway-side handle for one online daemon. It carries
-// the daemon's wss conn (for bridge→daemon writes) and a swappable writer
-// callback that handleBridge installs to receive daemon→bridge frames.
-//
-// The dconn read loop lives in handleDaemon: when a frame arrives it calls
-// Deliver, which routes to the currently-installed writer or drops if no
-// bridge is subscribed. This decouples the daemon's read goroutine from any
-// individual bridge session and eliminates the leak that used to happen
-// when a bridge disconnected mid-stream.
+// DaemonProxy holds the live daemon connection and its single bridge lease.
 type DaemonProxy struct {
-	conn connIO
-	mu   sync.Mutex
-	w    func(context.Context, proto.Frame) error
+	conn      connIO
+	lifecycle bool
+	mu        sync.Mutex
+	done      chan struct{}
+	nextLease uint64
+	lease     *bridgeLease
 }
 
-// NewDaemonProxy wraps an authenticated daemon conn.
-func NewDaemonProxy(c connIO) *DaemonProxy {
-	return &DaemonProxy{conn: c}
+// bridgeLease is reserved until the daemon acknowledges cancellation or its
+// connection closes. The same lease owns both the request and reply paths.
+type bridgeLease struct {
+	id     string
+	conn   connIO
+	ctx    context.Context
+	endAck chan struct{}
+	ending bool // protected by the daemon proxy mutex
 }
 
-// Send forwards f to the daemon. Used by handleBridge's main loop.
-func (p *DaemonProxy) Send(ctx context.Context, f proto.Frame) error {
-	return p.conn.Send(ctx, f)
+var (
+	errDaemonBusy    = errors.New("daemon_busy")
+	errDaemonOffline = errors.New("daemon_offline")
+)
+
+func NewDaemonProxy(c connIO, lifecycle bool) *DaemonProxy {
+	return &DaemonProxy{conn: c, lifecycle: lifecycle, done: make(chan struct{})}
 }
 
-// Close closes the underlying daemon conn. Used by SessionTable.Revoke.
-func (p *DaemonProxy) Close() error { return p.conn.Close() }
-
-// SetWriter installs the daemon→bridge writer. Pass nil to clear (typically
-// from handleBridge's defer when its session ends).
-func (p *DaemonProxy) SetWriter(w func(context.Context, proto.Frame) error) {
+func (p *DaemonProxy) acquire(ctx context.Context, c connIO) (*bridgeLease, error) {
 	p.mu.Lock()
-	p.w = w
-	p.mu.Unlock()
-}
-
-// Deliver routes a frame from the daemon to the currently-installed writer.
-// Drops the frame if no bridge is subscribed.
-func (p *DaemonProxy) Deliver(ctx context.Context, f proto.Frame) error {
-	p.mu.Lock()
-	w := p.w
-	p.mu.Unlock()
-	if w == nil {
-		return nil
+	defer p.mu.Unlock()
+	select {
+	case <-p.done:
+		return nil, errDaemonOffline
+	default:
 	}
-	return w(ctx, f)
+	if p.lease != nil {
+		return nil, errDaemonBusy
+	}
+	p.nextLease++
+	p.lease = &bridgeLease{
+		id: strconv.FormatUint(p.nextLease, 10), conn: c, ctx: ctx,
+		endAck: make(chan struct{}, 1),
+	}
+	return p.lease, nil
+}
+
+func (p *DaemonProxy) Close() {
+	p.mu.Lock()
+	select {
+	case <-p.done:
+		p.mu.Unlock()
+		return
+	default:
+		close(p.done)
+	}
+	p.mu.Unlock()
+	_ = p.conn.Close()
+}
+
+func (p *DaemonProxy) end(ctx context.Context, lease *bridgeLease) {
+	if !p.lifecycle {
+		// This daemon cannot cancel individual bridge operations. Reconnect to
+		// discard its old tools and Noise state before admitting a new bridge.
+		p.Close()
+		return
+	}
+	p.mu.Lock()
+	if p.lease != lease {
+		p.mu.Unlock()
+		return
+	}
+	lease.ending = true
+	p.mu.Unlock()
+
+	if err := p.conn.Send(ctx, proto.Frame{Type: proto.FrameTypeSessionEnd, ReqID: lease.id}); err != nil {
+		p.Close()
+		return
+	}
+	select {
+	case <-lease.endAck:
+		p.mu.Lock()
+		if p.lease == lease {
+			p.lease = nil
+		}
+		p.mu.Unlock()
+	case <-p.done:
+	case <-ctx.Done():
+		p.Close()
+	}
+}
+
+func (p *DaemonProxy) deliver(f proto.Frame) {
+	p.mu.Lock()
+	lease := p.lease
+	if f.Type == proto.FrameTypeSessionEndAck {
+		if lease != nil && lease.ending && lease.id == f.ReqID {
+			select {
+			case lease.endAck <- struct{}{}:
+			default:
+			}
+		}
+		p.mu.Unlock()
+		return
+	}
+	if lease == nil || lease.ending {
+		p.mu.Unlock()
+		return
+	}
+	p.mu.Unlock()
+	if err := lease.conn.Send(lease.ctx, f); err != nil {
+		_ = lease.conn.Close()
+	}
 }
 
 // Registry tracks online daemons by name. Concurrent-safe.

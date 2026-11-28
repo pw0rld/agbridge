@@ -20,15 +20,15 @@ func (r *Router) CapabilitiesHandler(ctx context.Context, _ json.RawMessage) (an
 	defer r.unregisterCall(reqID)
 
 	if err := r.sendInner(ctx, proto.Frame{Type: proto.FrameTypeCapabilitiesRequest, ReqID: reqID}); err != nil {
-		return mcpErrorResult(errcode.New("network_lost", err.Error())), nil
+		return mcpErrorResult(networkError(err)), nil
 	}
 
 	select {
 	case <-ctx.Done():
-		return mcpErrorResult(errcode.New("network_lost", "context cancelled")), nil
+		return mcpErrorResult(requestContextError(ctx)), nil
 	case f, ok := <-ch:
 		if !ok {
-			return mcpErrorResult(errcode.New("network_lost", "connection reset")), nil
+			return mcpErrorResult(r.closedCallError()), nil
 		}
 		switch f.Type {
 		case proto.FrameTypeCapabilitiesResponse:

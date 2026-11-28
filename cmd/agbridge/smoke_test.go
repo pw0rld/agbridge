@@ -14,11 +14,7 @@ import (
 	"github.com/pw0rld/agbridge/internal/cliclient"
 	"github.com/pw0rld/agbridge/internal/config"
 	"github.com/pw0rld/agbridge/internal/gateway"
-	"github.com/pw0rld/agbridge/internal/handshake"
-	"github.com/pw0rld/agbridge/internal/proto"
-	"github.com/pw0rld/agbridge/internal/transport"
 	"github.com/pw0rld/agbridge/internal/transport/testcerts"
-	"github.com/pw0rld/agbridge/internal/transport/wss"
 )
 
 // phase4Env is the shared gateway+fake-daemon harness for in-process CLI
@@ -82,43 +78,19 @@ func setupPhase4(t *testing.T, dcfg *config.DaemonConfig) *phase4Env {
 	}
 	u := (&url.URL{Scheme: "wss", Host: inst.Addr.String(), Path: "/"}).String()
 
-	dconn, err := wss.Dial(ctx, u, transport.Credentials{}, cliCfg)
+	cfgCopy := *dcfg
+	cfgCopy.GatewayURL = u
+	cfgCopy.DaemonName = "lab01"
+	cfgCopy.RegistrationToken = "daemon-tok-1"
+	dconn, lifecycle, err := daemonDialAndHandshake(ctx, &cfgCopy, cliCfg)
 	if err != nil {
-		t.Fatalf("daemon dial: %v", err)
+		t.Fatalf("daemon handshake: %v", err)
+	}
+	if !lifecycle {
+		t.Fatal("daemon lifecycle negotiation failed")
 	}
 	t.Cleanup(func() { dconn.Close() })
-	dh, _ := handshake.Hello{Role: "daemon", Name: "lab01", Secret: "daemon-tok-1"}.Encode()
-	_ = dconn.Send(ctx, proto.Frame{Type: proto.FrameTypeHello, Payload: dh})
-	if ack, _ := dconn.Recv(ctx); ack.Type != proto.FrameTypeHelloAck {
-		t.Fatalf("daemon hello ack: %v", ack.Type)
-	}
-	go runFakeDaemon(ctx, dconn, dcfg)
+	go runDaemonSession(ctx, dconn, &cfgCopy, nil, lifecycle)
 
 	return &phase4Env{ctx: ctx, gatewayURL: u, cliCfg: cliCfg}
-}
-
-// runFakeDaemon drives a daemonState dispatch loop on a pre-handshaked wss
-// connection. Reuses the production daemonState so tests exercise the same
-// frame routing as the real daemon binary.
-func runFakeDaemon(ctx context.Context, conn *wss.Conn, cfg *config.DaemonConfig) {
-	state := &daemonState{
-		cfg:     cfg,
-		conn:    conn,
-		writes:  make(map[string]*writeSlot),
-		streams: make(map[string]*streamSlot),
-	}
-	for {
-		f, err := conn.Recv(ctx)
-		if err != nil {
-			return
-		}
-		if f.Type != proto.FrameTypeRoute {
-			continue
-		}
-		inner, err := proto.Decode(f.Payload)
-		if err != nil {
-			continue
-		}
-		state.dispatch(ctx, inner)
-	}
 }

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 )
 
@@ -91,5 +92,38 @@ func TestSaveLoadGatewayRoundTrip(t *testing.T) {
 	}
 	if out.Listen != ":443" {
 		t.Fatal("listen lost")
+	}
+}
+
+func TestUpdateBridgePreservesConcurrentChanges(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	if err := SaveBridge(path, &BridgeState{Version: CurrentVersion}); err != nil {
+		t.Fatal(err)
+	}
+
+	const callers = 16
+	start := make(chan struct{})
+	results := make(chan error, callers)
+	for i := 0; i < callers; i++ {
+		go func() {
+			<-start
+			results <- UpdateBridge(path, func(s *BridgeState) error {
+				s.SetWorkingDirectory(strconv.Itoa(i), "/work")
+				return nil
+			})
+		}()
+	}
+	close(start)
+	for i := 0; i < callers; i++ {
+		if err := <-results; err != nil {
+			t.Fatal(err)
+		}
+	}
+	st, err := LoadBridge(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.WorkingDirs) != callers {
+		t.Fatalf("saved directories = %v, want %d independent updates", st.WorkingDirs, callers)
 	}
 }

@@ -2,6 +2,7 @@ package tools
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"io/fs"
 	"os"
@@ -26,27 +27,27 @@ const SearchSnippetCap = 200
 // defaultIgnoredDirs are skipped during directory walk regardless of
 // glob. AI agents almost never want to grep these.
 var defaultIgnoredDirs = map[string]struct{}{
-	".git":            {},
-	"node_modules":    {},
-	"vendor":          {},
-	"__pycache__":     {},
-	".next":           {},
-	"dist":            {},
-	"build":           {},
-	"target":          {},
-	".venv":           {},
-	"venv":            {},
-	".tox":            {},
-	".pytest_cache":   {},
-	".mypy_cache":     {},
-	".ruff_cache":     {},
-	".idea":           {},
-	".vscode":         {},
-	".DS_Store":       {},
-	".cache":          {},
-	".cargo":          {},
-	".gradle":         {},
-	".terraform":      {},
+	".git":          {},
+	"node_modules":  {},
+	"vendor":        {},
+	"__pycache__":   {},
+	".next":         {},
+	"dist":          {},
+	"build":         {},
+	"target":        {},
+	".venv":         {},
+	"venv":          {},
+	".tox":          {},
+	".pytest_cache": {},
+	".mypy_cache":   {},
+	".ruff_cache":   {},
+	".idea":         {},
+	".vscode":       {},
+	".DS_Store":     {},
+	".cache":        {},
+	".cargo":        {},
+	".gradle":       {},
+	".terraform":    {},
 }
 
 // Search walks path and returns matches.
@@ -54,6 +55,11 @@ var defaultIgnoredDirs = map[string]struct{}{
 // literal substring. Glob (e.g. "**/*.go") further filters files; empty
 // = no extra filter.
 func Search(req searchproto.SearchRequest) searchproto.SearchResponse {
+	return SearchContext(context.Background(), req)
+}
+
+// SearchContext checks for cancellation between directory entries and lines.
+func SearchContext(ctx context.Context, req searchproto.SearchRequest) searchproto.SearchResponse {
 	t0 := time.Now()
 	if req.Pattern == "" {
 		return searchproto.SearchResponse{Err: "bad_payload", ErrDetail: "pattern required"}
@@ -105,6 +111,9 @@ func Search(req searchproto.SearchRequest) searchproto.SearchResponse {
 	)
 
 	walkErr := filepath.WalkDir(req.Path, func(p string, d fs.DirEntry, err error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if err != nil {
 			return nil // skip unreadable entries
 		}
@@ -144,7 +153,7 @@ func Search(req searchproto.SearchRequest) searchproto.SearchResponse {
 		scanner := bufio.NewScanner(f)
 		scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 		lineNum := 0
-		for scanner.Scan() {
+		for ctx.Err() == nil && scanner.Scan() {
 			lineNum++
 			line := scanner.Text()
 			var matchedLine bool
@@ -188,7 +197,7 @@ func Search(req searchproto.SearchRequest) searchproto.SearchResponse {
 			}
 		}
 		f.Close()
-		return nil
+		return ctx.Err()
 	})
 
 	resp := searchproto.SearchResponse{

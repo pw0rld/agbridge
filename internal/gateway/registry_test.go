@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/pw0rld/agbridge/internal/proto"
 )
@@ -19,7 +20,7 @@ func (s *stubConn) Close() error                              { s.closed = true;
 func TestRegistryRegisterLookupUnregister(t *testing.T) {
 	r := NewRegistry()
 	c := &stubConn{}
-	p := NewDaemonProxy(c)
+	p := NewDaemonProxy(c, false)
 	if err := r.Register("lab01", p); err != nil {
 		t.Fatalf("register: %v", err)
 	}
@@ -35,30 +36,41 @@ func TestRegistryRegisterLookupUnregister(t *testing.T) {
 
 func TestRegistryRejectsDuplicate(t *testing.T) {
 	r := NewRegistry()
-	_ = r.Register("lab01", NewDaemonProxy(&stubConn{}))
-	if err := r.Register("lab01", NewDaemonProxy(&stubConn{})); err == nil {
+	_ = r.Register("lab01", NewDaemonProxy(&stubConn{}, false))
+	if err := r.Register("lab01", NewDaemonProxy(&stubConn{}, false)); err == nil {
 		t.Errorf("expected duplicate-registration error")
 	}
 }
 
-func TestDaemonProxyDropsWhenNoWriter(t *testing.T) {
-	p := NewDaemonProxy(&stubConn{})
-	if err := p.Deliver(context.Background(), proto.Frame{Type: proto.FrameTypePing}); err != nil {
-		t.Errorf("Deliver with no writer should be a no-op, got %v", err)
+func TestClosedDaemonCannotAcquireLease(t *testing.T) {
+	daemon := &stubConn{}
+	p := NewDaemonProxy(daemon, false)
+	if _, err := p.acquire(context.Background(), &stubConn{}); err != nil {
+		t.Fatal(err)
+	}
+	p.Close()
+	if !daemon.closed {
+		t.Fatal("proxy did not close its daemon connection")
+	}
+	if _, err := p.acquire(context.Background(), &stubConn{}); err != errDaemonOffline {
+		t.Fatalf("acquire after close: %v", err)
 	}
 }
 
-func TestDaemonProxySetAndClearWriter(t *testing.T) {
-	p := NewDaemonProxy(&stubConn{})
-	delivered := 0
-	p.SetWriter(func(_ context.Context, _ proto.Frame) error { delivered++; return nil })
-	_ = p.Deliver(context.Background(), proto.Frame{Type: proto.FrameTypePing})
-	if delivered != 1 {
-		t.Errorf("delivered = %d, want 1", delivered)
+func TestUnacknowledgedLeaseClosesDaemon(t *testing.T) {
+	daemon := &stubConn{}
+	p := NewDaemonProxy(daemon, true)
+	lease, err := p.acquire(context.Background(), &stubConn{})
+	if err != nil {
+		t.Fatal(err)
 	}
-	p.SetWriter(nil)
-	_ = p.Deliver(context.Background(), proto.Frame{Type: proto.FrameTypePing})
-	if delivered != 1 {
-		t.Errorf("delivered = %d after clear, want 1", delivered)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
+	defer cancel()
+	p.end(ctx, lease)
+	if !daemon.closed {
+		t.Fatal("proxy did not close daemon without a session end acknowledgement")
+	}
+	if _, err := p.acquire(context.Background(), &stubConn{}); err != errDaemonOffline {
+		t.Fatalf("new lease after acknowledgement timeout: %v", err)
 	}
 }

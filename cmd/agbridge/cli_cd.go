@@ -21,7 +21,6 @@ func newPwdCmd() *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			opts, err := loadOpts()
 			if err != nil {
-				printErrorJSON(cmd.ErrOrStderr(), "state_unreadable", err.Error(), false)
 				return err
 			}
 			return runPwd(cmd, opts)
@@ -35,7 +34,6 @@ func runPwd(cmd *cobra.Command, opts cliclient.Options) error {
 	defer cancel()
 	cwd, err := ensureWorkingDir(ctx, opts)
 	if err != nil {
-		printErrorJSON(cmd.ErrOrStderr(), "working_dir_unavailable", err.Error(), true)
 		return err
 	}
 	if g.json {
@@ -57,7 +55,6 @@ func newCdCmd() *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			opts, err := loadOpts()
 			if err != nil {
-				printErrorJSON(cmd.ErrOrStderr(), "state_unreadable", err.Error(), false)
 				return err
 			}
 			return runCd(cmd, args[0], opts)
@@ -69,18 +66,14 @@ func newCdCmd() *cobra.Command {
 func runCd(cmd *cobra.Command, arg string, opts cliclient.Options) error {
 	ctx, cancel := context.WithTimeout(cmd.Context(), g.timeout)
 	defer cancel()
-	cwd, err := ensureWorkingDir(ctx, opts)
+	target, err := resolveArg(ctx, opts, arg)
 	if err != nil {
-		printErrorJSON(cmd.ErrOrStderr(), "working_dir_unavailable", err.Error(), true)
 		return err
 	}
-	target := resolveRemotePath(cwd, arg)
 	if err := statIsDir(ctx, opts, target); err != nil {
-		printErrorJSON(cmd.ErrOrStderr(), "not_a_directory", err.Error(), false)
 		return err
 	}
-	if err := setWorkingDir(target); err != nil {
-		printErrorJSON(cmd.ErrOrStderr(), "state_unwritable", err.Error(), false)
+	if err := setWorkingDir(opts, target); err != nil {
 		return err
 	}
 	if g.json {
@@ -98,23 +91,22 @@ func statIsDir(ctx context.Context, opts cliclient.Options, target string) error
 		return c.Router().StatHandler(ctx, argsJSON)
 	})
 	if err != nil {
-		return err
+		return callError(err, true)
 	}
 	rmap, ok := res.(map[string]any)
 	if !ok {
-		return fmt.Errorf("stat %s: unexpected response shape", target)
+		return cliError("protocol_error", fmt.Sprintf("stat %s: unexpected response shape", target), false)
 	}
 	if isErr, _ := rmap["isError"].(bool); isErr {
-		code, message := toolErrorFields(rmap)
-		return fmt.Errorf("%s: %s", code, message)
+		return toolResultError(rmap, true)
 	}
 	meta, _ := rmap["_meta"].(map[string]any)
 	entry, ok := meta["entry"].(*fsproto.DirEntry)
 	if !ok || entry == nil {
-		return fmt.Errorf("stat %s: no entry returned", target)
+		return cliError("protocol_error", fmt.Sprintf("stat %s: no entry returned", target), false)
 	}
 	if entry.Type != "dir" {
-		return fmt.Errorf("%s is a %s, not a directory", target, entry.Type)
+		return cliError("not_a_directory", fmt.Sprintf("%s is a %s", target, entry.Type), false)
 	}
 	return nil
 }

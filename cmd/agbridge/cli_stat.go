@@ -23,7 +23,6 @@ func newStatCmd() *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			opts, err := loadOpts()
 			if err != nil {
-				printErrorJSON(cmd.ErrOrStderr(), "state_unreadable", err.Error(), false)
 				return err
 			}
 			return runStat(cmd, args[0], opts)
@@ -38,7 +37,6 @@ func runStat(cmd *cobra.Command, path string, opts cliclient.Options) error {
 
 	resolved, err := resolveArg(ctx, opts, path)
 	if err != nil {
-		printErrorJSON(cmd.ErrOrStderr(), "working_dir_unavailable", err.Error(), true)
 		return err
 	}
 	path = resolved
@@ -48,24 +46,19 @@ func runStat(cmd *cobra.Command, path string, opts cliclient.Options) error {
 		return c.Router().StatHandler(ctx, argsJSON)
 	})
 	if err != nil {
-		printErrorJSON(cmd.ErrOrStderr(), "network_lost", err.Error(), true)
-		return err
+		return callError(err, true)
 	}
 	rmap, ok := res.(map[string]any)
 	if !ok {
-		printErrorJSON(cmd.ErrOrStderr(), "protocol_error", "unexpected handler shape", false)
-		return fmt.Errorf("unexpected handler shape: %T", res)
+		return cliError("protocol_error", fmt.Sprintf("unexpected handler shape: %T", res), false)
 	}
 	if isErr, _ := rmap["isError"].(bool); isErr {
-		code, message := toolErrorFields(rmap)
-		printErrorJSON(cmd.ErrOrStderr(), code, message, false)
-		return fmt.Errorf("%s: %s", code, message)
+		return toolResultError(rmap, true)
 	}
 
 	entry, ok := extractStatEntry(rmap)
 	if !ok {
-		printErrorJSON(cmd.ErrOrStderr(), "protocol_error", "stat entry missing from response", false)
-		return fmt.Errorf("stat entry missing from response")
+		return cliError("protocol_error", "stat entry missing from response", false)
 	}
 
 	if g.json {

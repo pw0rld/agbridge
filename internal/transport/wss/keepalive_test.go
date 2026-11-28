@@ -1,7 +1,11 @@
 package wss
 
 import (
+	"bytes"
 	"context"
+	"crypto/tls"
+	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -17,6 +21,11 @@ import (
 // pair returns two Conns connected over an in-process TLS WebSocket. The
 // returned cleanup closes both and shuts down the test server.
 func pair(t *testing.T, opts KeepaliveOpts) (client, server *Conn, cleanup func()) {
+	t.Helper()
+	return pairWithKeepalive(t, opts, opts)
+}
+
+func pairWithKeepalive(t *testing.T, clientOpts, serverOpts KeepaliveOpts) (client, server *Conn, cleanup func()) {
 	t.Helper()
 	srvCfg, cliCfg := testcerts.MustGenerate(t)
 	upgrader := websocket.Upgrader{}
@@ -42,8 +51,8 @@ func pair(t *testing.T, opts KeepaliveOpts) (client, server *Conn, cleanup func(
 		t.Fatalf("dial: %v", err)
 	}
 	serverWS := <-got
-	client = NewConnWithKeepalive(clientWS, transport.Identity{Role: "client"}, opts)
-	server = NewConnWithKeepalive(serverWS, transport.Identity{Role: "server"}, opts)
+	client = NewConnWithKeepalive(clientWS, transport.Identity{Role: "client"}, clientOpts)
+	server = NewConnWithKeepalive(serverWS, transport.Identity{Role: "server"}, serverOpts)
 	return client, server, func() {
 		_ = client.Close()
 		_ = server.Close()
@@ -108,16 +117,71 @@ func TestKeepaliveClosesOnPongTimeout(t *testing.T) {
 	// Intentionally don't drive Recv on either side. The peer never
 	// auto-pongs because its read pump isn't running, so client's keepalive
 	// goroutine should hit PongTimeout and close the conn.
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-		_, err := client.Recv(ctx)
-		cancel()
-		if err != nil && err != context.DeadlineExceeded {
-			return // got the network error we expected
-		}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if _, err := client.Recv(ctx); err == nil || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("client conn never closed despite peer not ponging, recv error %v", err)
 	}
-	t.Fatalf("client conn never closed despite peer not ponging")
+}
+
+func TestKeepaliveLetsBackpressuredDataWriteFinish(t *testing.T) {
+	const interval = 15 * time.Millisecond
+	client, server, cleanup := pairWithKeepalive(t, KeepaliveOpts{
+		PingInterval: interval,
+		PongTimeout:  2 * time.Second,
+	}, KeepaliveOpts{Disable: true})
+	defer cleanup()
+	if err := tcpConn(t, client).SetWriteBuffer(4 << 10); err != nil {
+		t.Fatal(err)
+	}
+	if err := tcpConn(t, server).SetReadBuffer(32 << 10); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	payload := bytes.Repeat([]byte("transfer"), 1<<17)
+	sendDone := make(chan error, 1)
+	go func() {
+		sendDone <- client.Send(ctx, proto.Frame{Type: proto.FrameTypeRoute, ReqID: "slow", Payload: payload})
+	}()
+
+	// Keep the sender backpressured beyond a ping's write deadline, then
+	// resume draining so the data write can finish on the same connection.
+	select {
+	case err := <-sendDone:
+		t.Fatalf("data write returned while the peer was backpressured: %v", err)
+	case <-time.After(4 * interval):
+	}
+	frame, err := server.Recv(ctx)
+	if err != nil {
+		t.Fatalf("read backpressured frame: %v", err)
+	}
+	if frame.Type != proto.FrameTypeRoute || frame.ReqID != "slow" || !bytes.Equal(frame.Payload, payload) {
+		t.Fatal("backpressured frame was corrupted")
+	}
+	if err := <-sendDone; err != nil {
+		t.Fatalf("backpressured write failed: %v", err)
+	}
+	if err := server.Send(ctx, proto.Frame{Type: proto.FrameTypePong, ReqID: "slow"}); err != nil {
+		t.Fatalf("send follow-up reply: %v", err)
+	}
+	if reply, err := client.Recv(ctx); err != nil || reply.Type != proto.FrameTypePong || reply.ReqID != "slow" {
+		t.Fatalf("follow-up reply: %+v, %v", reply, err)
+	}
+}
+
+func tcpConn(t *testing.T, c *Conn) *net.TCPConn {
+	t.Helper()
+	tlsConn, ok := c.ws.UnderlyingConn().(*tls.Conn)
+	if !ok {
+		t.Fatal("test connection is not TLS")
+	}
+	tcpConn, ok := tlsConn.NetConn().(*net.TCPConn)
+	if !ok {
+		t.Fatal("test connection is not TCP")
+	}
+	return tcpConn
 }
 
 func TestKeepaliveDisable(t *testing.T) {

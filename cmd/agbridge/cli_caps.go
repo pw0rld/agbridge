@@ -11,18 +11,15 @@ import (
 	"github.com/pw0rld/agbridge/internal/cliclient"
 )
 
-// newCapsCmd asks the daemon for its current sandbox policy snapshot
-// (allowed cwds, read/write paths, env allowlist, file-size cap, etc).
-// Lets an AI agent introspect what it can attempt without burning an
-// exec on a guess.
+// newCapsCmd asks the daemon for its execution policy, default
+// working directory, and operational limits.
 func newCapsCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "caps",
-		Short: "Show daemon sandbox capabilities",
+		Short: "Show daemon capabilities",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			opts, err := loadOpts()
 			if err != nil {
-				printErrorJSON(cmd.ErrOrStderr(), "state_unreadable", err.Error(), false)
 				return err
 			}
 			return runCaps(cmd, opts)
@@ -40,23 +37,18 @@ func runCaps(cmd *cobra.Command, opts cliclient.Options) error {
 		return c.Router().CapabilitiesHandler(ctx, json.RawMessage(`{}`))
 	})
 	if err != nil {
-		printErrorJSON(cmd.ErrOrStderr(), "network_lost", err.Error(), true)
-		return err
+		return callError(err, true)
 	}
 	resMap, ok := res.(map[string]any)
 	if !ok {
-		printErrorJSON(cmd.ErrOrStderr(), "protocol_error", "unexpected handler result shape", false)
-		return fmt.Errorf("unexpected result shape: %T", res)
+		return cliError("protocol_error", fmt.Sprintf("unexpected result shape: %T", res), false)
 	}
 	if isErr, _ := resMap["isError"].(bool); isErr {
-		code, message := toolErrorFields(resMap)
-		printErrorJSON(cmd.ErrOrStderr(), code, message, false)
-		return fmt.Errorf("%s: %s", code, message)
+		return toolResultError(resMap, true)
 	}
 	caps, ok := extractCapabilities(resMap)
 	if !ok {
-		printErrorJSON(cmd.ErrOrStderr(), "protocol_error", "capabilities missing from response", false)
-		return fmt.Errorf("capabilities missing from response")
+		return cliError("protocol_error", "capabilities missing from response", false)
 	}
 	if g.json {
 		printJSON(cmd.OutOrStdout(), map[string]any{

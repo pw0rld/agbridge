@@ -1,9 +1,12 @@
 package tools
 
 import (
+	"context"
 	"errors"
+	"io"
 	"io/fs"
 	"os"
+	"sort"
 
 	"github.com/pw0rld/agbridge/internal/fsproto"
 )
@@ -14,6 +17,14 @@ import (
 // read_failed. The Err field is also set when the underlying readdir
 // returns a partial error.
 func ListDirectory(req fsproto.ListDirRequest) fsproto.ListDirResponse {
+	return ListDirectoryContext(context.Background(), req)
+}
+
+// ListDirectoryContext checks for cancellation between directory entries.
+func ListDirectoryContext(ctx context.Context, req fsproto.ListDirRequest) fsproto.ListDirResponse {
+	if ctx.Err() != nil {
+		return fsproto.ListDirResponse{Err: "network_lost", ErrDetail: ctx.Err().Error()}
+	}
 	info, err := os.Stat(req.Path)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -27,22 +38,32 @@ func ListDirectory(req fsproto.ListDirRequest) fsproto.ListDirResponse {
 			ErrDetail: "path is " + entryType(info) + ", expected directory",
 		}
 	}
-	dirents, err := os.ReadDir(req.Path)
+	dir, err := os.Open(req.Path)
 	if err != nil {
 		return fsproto.ListDirResponse{Err: "read_failed"}
 	}
-	entries := make([]fsproto.DirEntry, 0, len(dirents))
-	for _, d := range dirents {
-		fi, err := d.Info()
-		if err != nil {
-			// Skip entries that disappear mid-listdir rather than failing
-			// the whole call. AI agents prefer partial results over total
-			// failure here.
-			continue
+	defer dir.Close()
+	entries := make([]fsproto.DirEntry, 0)
+	for ctx.Err() == nil {
+		dirents, err := dir.ReadDir(256)
+		for _, d := range dirents {
+			if ctx.Err() != nil {
+				return fsproto.ListDirResponse{Err: "network_lost", ErrDetail: ctx.Err().Error()}
+			}
+			// Entries may disappear between reading the directory and stat.
+			if fi, err := d.Info(); err == nil {
+				entries = append(entries, fileInfoToEntry(d.Name(), fi))
+			}
 		}
-		entries = append(entries, fileInfoToEntry(d.Name(), fi))
+		if errors.Is(err, io.EOF) {
+			sort.Slice(entries, func(i, j int) bool { return entries[i].Name < entries[j].Name })
+			return fsproto.ListDirResponse{Entries: entries}
+		}
+		if err != nil {
+			return fsproto.ListDirResponse{Err: "read_failed"}
+		}
 	}
-	return fsproto.ListDirResponse{Entries: entries}
+	return fsproto.ListDirResponse{Err: "network_lost", ErrDetail: ctx.Err().Error()}
 }
 
 // Stat returns metadata for a single path.

@@ -52,7 +52,8 @@ type FileEditRequest struct {
 type UploadRequest struct {
 	DestPath       string `json:"dest_path"`
 	Mode           uint32 `json:"mode,omitempty"`
-	Source         string `json:"source"` // "chunks" | "url"
+	CreateMode     uint32 `json:"create_mode,omitempty"` // default for a new destination if Mode is zero
+	Source         string `json:"source"`                // "chunks" | "url"
 	URL            string `json:"url,omitempty"`
 	ExpectedSize   int64  `json:"expected_size,omitempty"`
 	ExpectedSha256 string `json:"expected_sha256,omitempty"`
@@ -77,9 +78,8 @@ type FileChunk struct {
 
 // FileComplete is the terminator. Read: daemon → bridge. Write: daemon →
 // bridge after Eof chunk processed. Err is empty on success. ErrDetail
-// is an operator-/AI-readable description (e.g., allowlist contents on
-// access errors) — old bridges can ignore it. BackupPath is populated
-// by edit_file when a pre-edit backup was written; empty means no
+// is an operator-/AI-readable description that old bridges can ignore.
+// BackupPath is populated by edit_file when a pre-edit backup was written; empty means no
 // backup (new file, or backup failed non-fatally).
 type FileComplete struct {
 	Size       int64  `json:"size"`

@@ -170,7 +170,7 @@ func TestCLIPlatformRoundTrip(t *testing.T) {
 				reply(inner.ReqID, proto.FrameTypeExecComplete, execproto.ExecComplete{})
 			case proto.FrameTypeUploadRequest:
 				req, err := fileproto.DecodeUploadRequest(inner.Payload)
-				if err != nil || req.DestPath != "/srv/project/data.bin" || req.Source != "chunks" {
+				if err != nil || req.DestPath != "/srv/project/data.bin" || req.Source != "chunks" || req.Mode != 0 || req.CreateMode != 0o644 {
 					t.Errorf("remote upload path: %+v, %v", req, err)
 				}
 				mu.Lock()
@@ -191,14 +191,34 @@ func TestCLIPlatformRoundTrip(t *testing.T) {
 				}
 			case proto.FrameTypeDownloadRequest:
 				req, err := fileproto.DecodeDownloadRequest(inner.Payload)
-				if err != nil || req.SrcPath != "/srv/project/data.bin" {
+				if err != nil {
 					t.Errorf("remote download path: %+v, %v", req, err)
+					return
+				}
+				switch req.SrcPath {
+				case "/srv/project/missing.bin":
+					reply(inner.ReqID, proto.FrameTypeFileComplete, fileproto.FileComplete{Err: "not_found"})
+					continue
+				case "/srv/project/interrupted.bin":
+					reply(inner.ReqID, proto.FrameTypeFileChunk, fileproto.FileChunk{Data: []byte("partial")})
+					return
+				case "/srv/project/bad-size.bin", "/srv/project/bad-hash.bin", "/srv/project/data.bin":
+				default:
+					t.Errorf("unexpected remote download path %q", req.SrcPath)
+					return
 				}
 				mu.Lock()
 				data := append([]byte{}, uploaded...)
 				mu.Unlock()
+				complete := fileproto.FileComplete{Size: int64(len(data)), Sha256: fmt.Sprintf("%x", sha256.Sum256(data))}
+				switch req.SrcPath {
+				case "/srv/project/bad-size.bin":
+					complete.Size++
+				case "/srv/project/bad-hash.bin":
+					complete.Sha256 = strings.Repeat("0", 64)
+				}
 				reply(inner.ReqID, proto.FrameTypeFileChunk, fileproto.FileChunk{Data: data, Eof: true})
-				reply(inner.ReqID, proto.FrameTypeFileComplete, fileproto.FileComplete{Size: int64(len(data)), Sha256: fmt.Sprintf("%x", sha256.Sum256(data))})
+				reply(inner.ReqID, proto.FrameTypeFileComplete, complete)
 			default:
 				t.Errorf("unexpected inner frame: %v", inner.Type)
 				return
@@ -210,17 +230,23 @@ func TestCLIPlatformRoundTrip(t *testing.T) {
 	gatewayURL = "wss" + strings.TrimPrefix(srv.URL, "https") + "/"
 	pin = fmt.Sprintf("sha256:%x", sha256.Sum256(srv.Certificate().Raw))
 	dir := filepath.Join(t.TempDir(), "client state \u6d4b\u8bd5")
-	run := func(args ...string) string {
+	execute := func(args ...string) (string, string, error) {
 		t.Helper()
 		cmd := newRootCmd()
 		var out, stderr bytes.Buffer
 		cmd.SetOut(&out)
 		cmd.SetErr(&stderr)
 		cmd.SetArgs(append([]string{"--state-dir", dir, "--timeout", "10s", "--json"}, args...))
-		if err := cmd.Execute(); err != nil {
-			t.Fatalf("%v: %v\n%s\n%s", args, err, out.String(), stderr.String())
+		err := executeRoot(cmd)
+		return out.String(), stderr.String(), err
+	}
+	run := func(args ...string) string {
+		t.Helper()
+		out, stderr, err := execute(args...)
+		if err != nil {
+			t.Fatalf("%v: %v\n%s\n%s", args, err, out, stderr)
 		}
-		return out.String()
+		return out
 	}
 	run("enroll", "--gateway", gatewayURL, "--token", "bridge-token")
 	st, err := state.LoadBridge(filepath.Join(dir, "state.json"))
@@ -250,10 +276,63 @@ func TestCLIPlatformRoundTrip(t *testing.T) {
 	if err := os.WriteFile(dest, []byte("old content"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.Chmod(dest, 0o751); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ name, code string }{
+		{"missing.bin", "not_found"},
+		{"interrupted.bin", ""},
+		{"bad-hash.bin", "sha256_mismatch"},
+		{"bad-size.bin", "size_mismatch"},
+	} {
+		_, stderr, err := execute("--timeout", "2s", "get", tc.name, dest)
+		if err == nil || (tc.code != "" && !strings.Contains(stderr, tc.code)) {
+			t.Fatalf("get %s error = %v, stderr = %q, want %q", tc.name, err, stderr, tc.code)
+		}
+		got, err := os.ReadFile(dest)
+		if err != nil || string(got) != "old content" {
+			t.Fatalf("get %s changed the original file: %q, %v", tc.name, got, err)
+		}
+	}
+	dirDest := filepath.Join(dir, "download-directory")
+	if err := os.Mkdir(dirDest, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, stderr, err := execute("get", "data.bin", dirDest); err == nil {
+		t.Fatalf("get unexpectedly replaced a directory: %s", stderr)
+	}
+	if runtime.GOOS == "windows" {
+		// Go opens Windows files without sharing deletion, preventing replacement.
+		locked, err := os.Open(dest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, stderr, getErr := execute("get", "data.bin", dest)
+		_ = locked.Close()
+		if getErr == nil || !strings.Contains(stderr, "write_failed") {
+			t.Fatalf("get locked destination error = %v, stderr = %q", getErr, stderr)
+		}
+		got, err := os.ReadFile(dest)
+		if err != nil || string(got) != "old content" {
+			t.Fatalf("get changed the locked file: %q, %v", got, err)
+		}
+	}
 	run("get", "data.bin", dest)
 	got, err := os.ReadFile(dest)
 	if err != nil || !bytes.Equal(got, data) {
 		t.Fatalf("download bytes changed: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(dest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o751 {
+			t.Fatalf("get changed destination mode to %o", info.Mode().Perm())
+		}
+	}
+	if files, err := filepath.Glob(filepath.Join(dir, ".agbridge-get-*")); err != nil || len(files) != 0 {
+		t.Fatalf("leftover download files: %v, %v", files, err)
 	}
 
 	if runtime.GOOS == "windows" {

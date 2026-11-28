@@ -12,7 +12,7 @@ import (
 )
 
 // TestCapsLiveAgainstFixture exercises the full CapabilitiesHandler
-// round-trip against the in-process fake daemon. runFakeDaemon reuses
+// round-trip against the in-process daemon. runDaemonSession uses
 // daemonState.dispatch so FrameTypeCapabilitiesRequest is handled
 // the same way as in the real binary.
 func TestCapsLiveAgainstFixture(t *testing.T) {

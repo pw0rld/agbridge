@@ -40,3 +40,20 @@ func TestHelloDaemonOmitsTarget(t *testing.T) {
 		t.Errorf("daemon TargetDaemon should be empty, got %q", got.TargetDaemon)
 	}
 }
+
+func TestHelloDaemonNegotiatesSessionLifecycle(t *testing.T) {
+	hello := Hello{Role: "daemon", Name: "lab01", Secret: "tok", SessionLifecycle: true}
+	payload, err := hello.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := DecodeHello(payload)
+	if err != nil || decoded != hello {
+		t.Fatalf("decode extension: %+v, %v", decoded, err)
+	}
+	legacyPayload := payload[:len(payload)-len(SessionLifecycleV1)]
+	legacy, err := DecodeHello(legacyPayload)
+	if err != nil || legacy.SessionLifecycle || legacy.Name != hello.Name || legacy.Secret != hello.Secret {
+		t.Fatalf("decode legacy: %+v, %v", legacy, err)
+	}
+}

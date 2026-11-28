@@ -10,7 +10,7 @@ import (
 	"github.com/pw0rld/agbridge/internal/errcode"
 	"github.com/pw0rld/agbridge/internal/fileproto"
 	"github.com/pw0rld/agbridge/internal/fsproto"
-	
+
 	"github.com/pw0rld/agbridge/internal/proto"
 )
 
@@ -40,7 +40,7 @@ func (r *Router) ReadFileHandler(ctx context.Context, raw json.RawMessage) (any,
 	defer r.unregisterCall(reqID)
 
 	if err := r.sendInner(ctx, proto.Frame{Type: proto.FrameTypeFileReadRequest, ReqID: reqID, Payload: reqJSON}); err != nil {
-		return mcpErrorResult(errcode.New("network_lost", err.Error())), nil
+		return mcpErrorResult(networkError(err)), nil
 	}
 
 	emit := EmitterFromContext(ctx)
@@ -49,10 +49,10 @@ func (r *Router) ReadFileHandler(ctx context.Context, raw json.RawMessage) (any,
 	for {
 		select {
 		case <-ctx.Done():
-			return mcpErrorResult(errcode.New("network_lost", "context cancelled")), nil
+			return mcpErrorResult(requestContextError(ctx)), nil
 		case f, ok := <-ch:
 			if !ok {
-				return mcpErrorResult(errcode.New("network_lost", "connection reset")), nil
+				return mcpErrorResult(r.closedCallError()), nil
 			}
 			switch f.Type {
 			case proto.FrameTypeFileChunk:
@@ -156,12 +156,12 @@ func (r *Router) WriteFileHandler(ctx context.Context, raw json.RawMessage) (any
 
 	reqJSON, _ := fileproto.FileWriteRequest{Path: args.Path, Mode: args.Mode}.Encode()
 	if err := r.sendInner(ctx, proto.Frame{Type: proto.FrameTypeFileWriteRequest, ReqID: reqID, Payload: reqJSON}); err != nil {
-		return mcpErrorResult(errcode.New("network_lost", err.Error())), nil
+		return mcpErrorResult(networkError(err)), nil
 	}
 
 	if len(content) == 0 {
 		if err := r.sendFileChunk(ctx, reqID, fileproto.FileChunk{Eof: true}); err != nil {
-			return mcpErrorResult(errcode.New("network_lost", err.Error())), nil
+			return mcpErrorResult(networkError(err)), nil
 		}
 	} else {
 		for off := 0; off < len(content); off += writeChunkSize {
@@ -171,7 +171,7 @@ func (r *Router) WriteFileHandler(ctx context.Context, raw json.RawMessage) (any
 			}
 			chunk := fileproto.FileChunk{Data: content[off:end], Eof: end == len(content)}
 			if err := r.sendFileChunk(ctx, reqID, chunk); err != nil {
-				return mcpErrorResult(errcode.New("network_lost", err.Error())), nil
+				return mcpErrorResult(networkError(err)), nil
 			}
 		}
 	}
@@ -179,10 +179,10 @@ func (r *Router) WriteFileHandler(ctx context.Context, raw json.RawMessage) (any
 	for {
 		select {
 		case <-ctx.Done():
-			return mcpErrorResult(errcode.New("network_lost", "context cancelled")), nil
+			return mcpErrorResult(requestContextError(ctx)), nil
 		case f, ok := <-ch:
 			if !ok {
-				return mcpErrorResult(errcode.New("network_lost", "connection reset")), nil
+				return mcpErrorResult(r.closedCallError()), nil
 			}
 			switch f.Type {
 			case proto.FrameTypeFileComplete:
@@ -248,15 +248,15 @@ func (r *Router) EditFileHandler(ctx context.Context, raw json.RawMessage) (any,
 	defer r.unregisterCall(reqID)
 
 	if err := r.sendInner(ctx, proto.Frame{Type: proto.FrameTypeFileEditRequest, ReqID: reqID, Payload: reqJSON}); err != nil {
-		return mcpErrorResult(errcode.New("network_lost", err.Error())), nil
+		return mcpErrorResult(networkError(err)), nil
 	}
 
 	select {
 	case <-ctx.Done():
-		return mcpErrorResult(errcode.New("network_lost", "context cancelled")), nil
+		return mcpErrorResult(requestContextError(ctx)), nil
 	case f, ok := <-ch:
 		if !ok {
-			return mcpErrorResult(errcode.New("network_lost", "connection reset")), nil
+			return mcpErrorResult(r.closedCallError()), nil
 		}
 		switch f.Type {
 		case proto.FrameTypeFileComplete:
@@ -317,14 +317,14 @@ func (r *Router) StatHandler(ctx context.Context, raw json.RawMessage) (any, err
 	defer r.unregisterCall(reqID)
 
 	if err := r.sendInner(ctx, proto.Frame{Type: proto.FrameTypeStatRequest, ReqID: reqID, Payload: reqJSON}); err != nil {
-		return mcpErrorResult(errcode.New("network_lost", err.Error())), nil
+		return mcpErrorResult(networkError(err)), nil
 	}
 	select {
 	case <-ctx.Done():
-		return mcpErrorResult(errcode.New("network_lost", "context cancelled")), nil
+		return mcpErrorResult(requestContextError(ctx)), nil
 	case f, ok := <-ch:
 		if !ok {
-			return mcpErrorResult(errcode.New("network_lost", "connection reset")), nil
+			return mcpErrorResult(r.closedCallError()), nil
 		}
 		switch f.Type {
 		case proto.FrameTypeStatResponse:

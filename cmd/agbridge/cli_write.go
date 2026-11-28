@@ -28,7 +28,7 @@ import (
 func newWriteCmd() *cobra.Command {
 	var content string
 	var fromFile string
-	var mode uint32
+	var modeStr string
 	var explicit bool
 	cmd := &cobra.Command{
 		Use:   "write <path>",
@@ -42,20 +42,22 @@ func newWriteCmd() *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			opts, err := loadOpts()
 			if err != nil {
-				printErrorJSON(cmd.ErrOrStderr(), "state_unreadable", err.Error(), false)
 				return err
+			}
+			mode, err := parseMode(modeStr)
+			if err != nil {
+				return cliError("bad_payload", err.Error(), false)
 			}
 			data, err := resolveWriteContent(cmd, content, explicit, fromFile)
 			if err != nil {
-				printErrorJSON(cmd.ErrOrStderr(), "bad_payload", err.Error(), false)
-				return err
+				return cliError("bad_payload", err.Error(), false)
 			}
 			return runWrite(cmd, args[0], data, mode, opts)
 		},
 	}
 	cmd.Flags().StringVar(&content, "content", "", "inline content (use empty string to touch a zero-byte file)")
 	cmd.Flags().StringVar(&fromFile, "from-file", "", "read content from a local file path")
-	cmd.Flags().Uint32Var(&mode, "mode", 0, "file mode (octal, e.g. 0644); 0 = daemon default")
+	cmd.Flags().StringVar(&modeStr, "mode", "", "file mode (octal, e.g. 0644); 0 preserves an existing file mode")
 	return cmd
 }
 
@@ -83,7 +85,6 @@ func runWrite(cmd *cobra.Command, path string, data []byte, mode uint32, opts cl
 
 	resolved, err := resolveArg(ctx, opts, path)
 	if err != nil {
-		printErrorJSON(cmd.ErrOrStderr(), "working_dir_unavailable", err.Error(), true)
 		return err
 	}
 	path = resolved
@@ -105,18 +106,14 @@ func runWrite(cmd *cobra.Command, path string, data []byte, mode uint32, opts cl
 		return c.Router().WriteFileHandler(ctx, argsJSON)
 	})
 	if err != nil {
-		printErrorJSON(cmd.ErrOrStderr(), "network_lost", err.Error(), true)
-		return err
+		return callError(err, false)
 	}
 	rmap, ok := res.(map[string]any)
 	if !ok {
-		printErrorJSON(cmd.ErrOrStderr(), "protocol_error", "unexpected handler shape", false)
-		return fmt.Errorf("unexpected handler shape: %T", res)
+		return cliError("protocol_error", fmt.Sprintf("unexpected handler shape: %T", res), false)
 	}
 	if isErr, _ := rmap["isError"].(bool); isErr {
-		code, message := toolErrorFields(rmap)
-		printErrorJSON(cmd.ErrOrStderr(), code, message, false)
-		return fmt.Errorf("%s: %s", code, message)
+		return toolResultError(rmap, false)
 	}
 
 	meta, _ := rmap["_meta"].(map[string]any)
@@ -139,4 +136,3 @@ func runWrite(cmd *cobra.Command, path string, data []byte, mode uint32, opts cl
 	fmt.Fprintf(cmd.OutOrStdout(), "wrote %d bytes to %s (sha256=%s)\n", size, path, sha)
 	return nil
 }
-

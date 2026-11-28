@@ -43,9 +43,9 @@ maintainers will handle the rest.
 
 In scope (please report):
 
-- **Bypass of `allowed_read_paths` / `allowed_write_paths` /
-  `allowed_exec_cwds`.** Any way to make the daemon access a file
-  or directory outside its configured allowlist.
+- **Bypass of the daemon account's privileges.** The operating system
+  controls which files the daemon can access. The configured working
+  directory supplies a base for relative paths.
 - **Bypass of `allowed_bridge_pubkeys`.** Any way to make a daemon
   accept a Noise handshake from a pubkey not on its list.
 - **Bypass of `forbidden_ports`.** Any way to make port-forward

@@ -24,7 +24,6 @@ func newCatCmd() *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			opts, err := loadOpts()
 			if err != nil {
-				printErrorJSON(cmd.ErrOrStderr(), "state_unreadable", err.Error(), false)
 				return err
 			}
 			return runCat(cmd, args[0], offset, limit, opts)
@@ -43,7 +42,6 @@ func runCat(cmd *cobra.Command, path string, offset, limit int64, opts cliclient
 
 	resolved, err := resolveArg(ctx, opts, path)
 	if err != nil {
-		printErrorJSON(cmd.ErrOrStderr(), "working_dir_unavailable", err.Error(), true)
 		return err
 	}
 	path = resolved
@@ -57,18 +55,14 @@ func runCat(cmd *cobra.Command, path string, offset, limit int64, opts cliclient
 		return c.Router().ReadFileHandler(ctx, argsJSON)
 	})
 	if err != nil {
-		printErrorJSON(cmd.ErrOrStderr(), "network_lost", err.Error(), true)
-		return err
+		return callError(err, true)
 	}
 	rmap, ok := res.(map[string]any)
 	if !ok {
-		printErrorJSON(cmd.ErrOrStderr(), "protocol_error", "unexpected handler shape", false)
-		return fmt.Errorf("unexpected handler shape: %T", res)
+		return cliError("protocol_error", fmt.Sprintf("unexpected handler shape: %T", res), false)
 	}
 	if isErr, _ := rmap["isError"].(bool); isErr {
-		code, message := toolErrorFields(rmap)
-		printErrorJSON(cmd.ErrOrStderr(), code, message, false)
-		return fmt.Errorf("%s: %s", code, message)
+		return toolResultError(rmap, true)
 	}
 
 	// Extract content. Handler returns text in content[0].text when the
@@ -88,8 +82,7 @@ func runCat(cmd *cobra.Command, path string, offset, limit int64, opts cliclient
 	if b64Str, ok := meta["content_b64"].(string); ok && b64Str != "" {
 		decoded, dErr := base64.StdEncoding.DecodeString(b64Str)
 		if dErr != nil {
-			printErrorJSON(cmd.ErrOrStderr(), "bad_payload", "decode content_b64: "+dErr.Error(), false)
-			return dErr
+			return cliError("bad_payload", "decode content_b64: "+dErr.Error(), false)
 		}
 		data = decoded
 	} else {

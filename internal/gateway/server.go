@@ -20,11 +20,12 @@ import (
 	"github.com/pw0rld/agbridge/internal/transport/wss"
 )
 
-// sessionReplacedTimeout caps how long the gateway will wait to push the
-// session_replaced error frame down the old bridge's conn before yanking
-// it. Kept short so a slow or already-half-dead peer doesn't delay the new
-// bridge's setup.
-const sessionReplacedTimeout = time.Second
+const (
+	helloTimeout      = 10 * time.Second
+	firstRouteTimeout = 10 * time.Second
+	sessionEndTimeout = 3 * time.Second // includes the daemon's 2s drain window and the round trip
+	relayErrorTimeout = time.Second
+)
 
 // connIO is the subset of *wss.Conn used by handlers; declared here so
 // tests can substitute stubs.
@@ -84,7 +85,9 @@ func RunWithHandler(ctx context.Context, tlsCfg *tls.Config, cfg *config.Gateway
 
 func handleConn(ctx context.Context, c connIO, inst *Instance, reg *Registry, aud *audit.Writer) {
 	defer c.Close()
-	hello, ok := readHello(ctx, c)
+	helloCtx, cancel := context.WithTimeout(ctx, helloTimeout)
+	hello, ok := readHello(helloCtx, c)
+	cancel()
 	if !ok {
 		_ = aud.Append(map[string]any{"event": "handshake_malformed"})
 		return
@@ -119,18 +122,33 @@ func handleDaemon(ctx context.Context, c connIO, h handshake.Hello, inst *Instan
 		_ = aud.Append(map[string]any{"event": "auth_failed", "role": "daemon", "name": h.Name})
 		return
 	}
-	proxy := NewDaemonProxy(c)
+	proxy := NewDaemonProxy(c, h.SessionLifecycle)
+	// Before it can start a lease, the bridge must wait for the daemon's
+	// HelloAck to be written on the shared WebSocket.
+	proxy.mu.Lock()
 	if err := reg.Register(h.Name, proxy); err != nil {
+		proxy.mu.Unlock()
 		_ = c.Send(ctx, errFrame("duplicate_daemon"))
 		_ = aud.Append(map[string]any{"event": "auth_failed", "role": "daemon", "name": h.Name, "reason": "duplicate"})
 		return
 	}
 	defer reg.Unregister(h.Name)
+	defer proxy.Close()
 	_, release := inst.Sessions.Register(&Session{
 		Role: "daemon", Name: h.Name, KeyHash: entry.TokenHash, Conn: c,
 	})
 	defer release()
-	_ = c.Send(ctx, proto.Frame{Type: proto.FrameTypeHelloAck})
+	var ack proto.Frame
+	ack.Type = proto.FrameTypeHelloAck
+	if h.SessionLifecycle {
+		ack.Payload = []byte(handshake.SessionLifecycleV1)
+	}
+	err := c.Send(ctx, ack)
+	proxy.mu.Unlock()
+	if err != nil {
+		proxy.Close()
+		return
+	}
 	_ = aud.Append(map[string]any{"event": "auth_ok", "role": "daemon", "name": h.Name})
 	// Pair the auth_ok with a conn_close on the way out so the audit log is
 	// a complete connect/disconnect ledger — operators consuming the log
@@ -145,9 +163,10 @@ func handleDaemon(ctx context.Context, c connIO, h handshake.Hello, inst *Instan
 	for {
 		f, err := c.Recv(ctx)
 		if err != nil {
+			proxy.Close()
 			return
 		}
-		_ = proxy.Deliver(ctx, f)
+		proxy.deliver(f)
 	}
 }
 
@@ -163,41 +182,6 @@ func handleBridge(ctx context.Context, c connIO, h handshake.Hello, inst *Instan
 		_ = aud.Append(map[string]any{"event": "authz_failed", "role": "bridge", "name": h.Name, "target": h.TargetDaemon})
 		return
 	}
-	// "last writer wins" semantics for bridges: a second bridge with the
-	// same identity replaces the first. The old bridge's daemon→bridge
-	// writer has been rebound to the new conn, so any pending tool call
-	// on the old bridge would hang forever waiting for a response that
-	// now lands elsewhere. We need to sever the old conn — but a naive
-	// Close would make the old bridge's supervisor auto-reconnect and
-	// kick the new one out, looping forever. Instead, send a
-	// session_replaced error frame first so the old bridge's router can
-	// recognise the eviction and exit instead of reconnecting (see
-	// runReader + superviseBridgeConn in cmd/agbridge/bridge.go).
-	replaced, _, release := inst.Sessions.ReplaceByRoleName(&Session{
-		Role: "bridge", Name: h.Name, KeyHash: entry.APIKeyHash, Conn: c,
-	})
-	defer release()
-	if replaced != nil {
-		sendCtx, sendCancel := context.WithTimeout(ctx, sessionReplacedTimeout)
-		_ = replaced.Send(sendCtx, errFrame("session_replaced"))
-		sendCancel()
-		_ = replaced.Close()
-		_ = aud.Append(map[string]any{
-			"event": "bridge_replaced", "name": h.Name,
-			"reason": "newer bridge with same identity connected",
-		})
-	}
-	_ = c.Send(ctx, proto.Frame{Type: proto.FrameTypeHelloAck})
-	_ = aud.Append(map[string]any{"event": "auth_ok", "role": "bridge", "name": h.Name, "target": h.TargetDaemon})
-	// Pair the auth_ok with a conn_close on the way out so the audit log
-	// is a complete connect/disconnect ledger (see handleDaemon for the
-	// daemon-side equivalent).
-	defer func() {
-		_ = aud.Append(map[string]any{"event": "conn_close", "role": "bridge", "name": h.Name, "target": h.TargetDaemon})
-	}()
-
-	apiKey := []byte(h.Secret)
-
 	proxy, ok := reg.Lookup(h.TargetDaemon)
 	if !ok {
 		_ = c.Send(ctx, errFrame("daemon_offline"))
@@ -205,20 +189,73 @@ func handleBridge(ctx context.Context, c connIO, h handshake.Hello, inst *Instan
 		return
 	}
 
-	// Subscribe to daemon→bridge frames for the duration of this session.
-	// On return, clear the writer so the daemon read loop in handleDaemon
-	// drops further frames instead of writing to a dead bconn.
 	bridgeCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	proxy.SetWriter(func(_ context.Context, f proto.Frame) error {
-		return c.Send(bridgeCtx, f)
+	lease, err := proxy.acquire(bridgeCtx, c)
+	if err != nil {
+		_ = c.Send(ctx, errFrame(err.Error()))
+		_ = aud.Append(map[string]any{"event": "route_failed", "reason": err.Error(), "target": h.TargetDaemon})
+		return
+	}
+	defer func() {
+		cancel()
+		endCtx, endCancel := context.WithTimeout(ctx, sessionEndTimeout)
+		defer endCancel()
+		proxy.end(endCtx, lease)
+	}()
+
+	_, release := inst.Sessions.Register(&Session{
+		Role: "bridge", Name: h.Name, KeyHash: entry.APIKeyHash, Conn: c,
 	})
-	defer proxy.SetWriter(nil)
+	defer release()
+
+	if proxy.lifecycle {
+		if err := proxy.conn.Send(bridgeCtx, proto.Frame{Type: proto.FrameTypeSessionStart, ReqID: lease.id}); err != nil {
+			proxy.Close()
+			_ = c.Send(ctx, errFrame("daemon_send_failed"))
+			return
+		}
+	}
+	if err := c.Send(ctx, proto.Frame{Type: proto.FrameTypeHelloAck}); err != nil {
+		return
+	}
+	_ = aud.Append(map[string]any{"event": "auth_ok", "role": "bridge", "name": h.Name, "target": h.TargetDaemon})
+	defer func() {
+		_ = aud.Append(map[string]any{"event": "conn_close", "role": "bridge", "name": h.Name, "target": h.TargetDaemon})
+	}()
+
+	// A daemon disconnect must interrupt the bridge reader independently of
+	// whether a new request arrives. Recv cancellation leaves its writer
+	// available briefly for the terminal error.
+	go func() {
+		select {
+		case <-proxy.done:
+			cancel()
+		case <-bridgeCtx.Done():
+		}
+	}()
+
+	apiKey := []byte(h.Secret)
+	initialCtx, stopInitial := context.WithTimeout(bridgeCtx, firstRouteTimeout)
+	defer stopInitial()
+	readCtx := initialCtx
 
 	// bridge → daemon main loop.
 	for {
-		f, err := c.Recv(bridgeCtx)
+		f, err := c.Recv(readCtx)
 		if err != nil {
+			select {
+			case <-proxy.done:
+				sendCtx, sendCancel := context.WithTimeout(ctx, relayErrorTimeout)
+				_ = c.Send(sendCtx, errFrame("daemon_recv_failed"))
+				sendCancel()
+			default:
+				if readCtx == initialCtx && errors.Is(err, context.DeadlineExceeded) {
+					sendCtx, sendCancel := context.WithTimeout(ctx, relayErrorTimeout)
+					_ = c.Send(sendCtx, errFrame("timeout"))
+					sendCancel()
+				}
+			}
 			return
 		}
 		switch f.Type {
@@ -229,9 +266,16 @@ func handleBridge(ctx context.Context, c connIO, h handshake.Hello, inst *Instan
 				_ = aud.Append(map[string]any{"event": "mac_failed", "agent": h.Name, "target": h.TargetDaemon})
 				return
 			}
+			// The initial deadline limits idle admissions. Tool calls can run
+			// as long as the peers remain connected and their own budgets allow.
+			if readCtx == initialCtx {
+				stopInitial()
+				readCtx = bridgeCtx
+			}
 			_ = aud.Append(map[string]any{"event": "route", "agent": h.Name, "target": h.TargetDaemon, "bytes": len(f.Payload)})
-			if err := proxy.Send(bridgeCtx, proto.Frame{Type: proto.FrameTypeRoute, Payload: inner}); err != nil {
-				_ = c.Send(bridgeCtx, errFrame("daemon_send_failed"))
+			if err := proxy.conn.Send(bridgeCtx, proto.Frame{Type: proto.FrameTypeRoute, Payload: inner}); err != nil {
+				proxy.Close()
+				_ = c.Send(ctx, errFrame("daemon_send_failed"))
 				return
 			}
 		case proto.FrameTypeNoiseInit, proto.FrameTypeNoiseRekey:
@@ -240,8 +284,9 @@ func handleBridge(ctx context.Context, c connIO, h handshake.Hello, inst *Instan
 			// Poly1305 tags, peer pub revealed for ACL on the daemon
 			// side). Gateway only relays bytes and audits the event.
 			_ = aud.Append(map[string]any{"event": "noise_relay", "agent": h.Name, "target": h.TargetDaemon, "frame_type": f.Type, "bytes": len(f.Payload)})
-			if err := proxy.Send(bridgeCtx, f); err != nil {
-				_ = c.Send(bridgeCtx, errFrame("daemon_send_failed"))
+			if err := proxy.conn.Send(bridgeCtx, f); err != nil {
+				proxy.Close()
+				_ = c.Send(ctx, errFrame("daemon_send_failed"))
 				return
 			}
 		default:

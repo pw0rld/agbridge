@@ -45,8 +45,8 @@ earlier:
 - The operator does not want to expose SSH or a broad VPN route.
 - The AI needs stable command output and structured errors, not an
   interactive terminal session.
-- Security wants local daemon policy: read/write path allowlists,
-  explicit exec enablement, environment filtering, and audit logs.
+- Operators need explicit exec enablement, environment filtering, and
+  audit logs.
 
 agbridge is designed for that gap. It is not a VPN replacement and it is
 not trying to beat OpenSSH at SSH. It provides a narrow remote operation
@@ -60,14 +60,13 @@ surface that is easy for an AI agent to call from a shell.
 | `agbridge daemon` | Remote machine | Executes file/command/transfer tools under daemon policy and dials the gateway outbound |
 | `agbridge <subcommand>` | AI client host | One-shot CLI calls (`ls`, `cat`, `exec`, etc.) that dial the gateway, invoke one operation, and exit |
 
-The enrollment role for the CLI client is still named `bridge` in flags
-and state files for protocol compatibility. In v0.0.2, that means a CLI
-client identity, not a long-running MCP stdio process.
+The enrollment role for the CLI client is named `bridge` in flags
+and state files.
 
 ## Features
 
 - **CLI-first AI surface**: `status`, `targets`, `config use`, `caps`,
-  `ai-help`, `ls`, `cat`, `stat`, `grep`, `write`, `edit`, `exec`,
+  `ai-help`, `cd`, `pwd`, `ls`, `cat`, `stat`, `grep`, `write`, `edit`, `exec`,
   `put`, and `get`.
 - **Outbound-only connectivity**: no inbound port on the AI client host
   or daemon host.
@@ -77,8 +76,8 @@ client identity, not a long-running MCP stdio process.
   hosted TLS frontends such as Cloudflare.
 - **One-shot enrollment**: gateway-issued tokens, local Noise key
   generation, and per-device `state.json`.
-- **Daemon policy**: file read/write allowlists, `exec_enabled`, env
-  allowlist, non-root daemon startup, file size caps, typed errors.
+- **Daemon policy**: `exec_enabled`, env allowlist, non-root daemon
+  startup, file size caps, typed errors.
 - **AI-friendly output**: human output by default, `--json` with
   `_schema:1`, and single-line structured error JSON on stderr.
 
@@ -181,14 +180,14 @@ agbridge gateway \
   --key /etc/agbridge/key.pem
 ```
 
-Issue a daemon token with the file policy and optional exec capability:
+Issue a daemon token with an initial working directory and optional exec capability:
 
 ```bash
 agbridge issue-token \
   --config /etc/agbridge/gateway.yaml \
   --role daemon \
   --name lab01 \
-  --allowed-paths /home/me/projects \
+  --default-working-dir /home/me/projects \
   --exec-enabled
 ```
 
@@ -210,6 +209,8 @@ Start with the connection and policy:
 agbridge status
 agbridge caps
 agbridge targets
+agbridge cd /home/me/projects
+agbridge pwd
 ```
 
 Read and inspect files:
@@ -233,6 +234,18 @@ agbridge put /tmp/build.tar.gz /home/me/projects/app/build.tar.gz
 agbridge get /home/me/projects/app/result.log /tmp/result.log
 ```
 
+`write` and `put` preserve the permission bits of existing regular files by
+default. Pass an octal `--mode` to set them explicitly. New files use
+`0644` by default. Upgrade the daemon to preserve permissions on
+overwrite. An older daemon applies `0644` for a default `write` and
+`0600` for a default `put`.
+
+`get` replaces the local destination after verifying the downloaded size
+and SHA-256. It preserves an existing regular file's permission bits and
+creates new files with mode `0600` on Unix. Downloads to paths occupied by
+directories fail. For these three commands, replacing a destination
+symlink replaces the link itself.
+
 Run a remote command when daemon policy enables exec:
 
 ```bash
@@ -253,8 +266,10 @@ agbridge -t lab02 cat /home/me/projects/app/README.md
 | `agbridge status` | Dial, authenticate, run E2E handshake, and report connectivity |
 | `agbridge targets` | List daemon targets known to local state |
 | `agbridge config use <name>` | Set the default daemon target |
-| `agbridge caps` | Show daemon policy, hostname, version, and file limits |
+| `agbridge caps` | Show daemon policy, hostname, version, working directory, and file limits |
 | `agbridge ai-help` | Print a compact AI instruction sheet |
+| `agbridge cd <path>` | Change the working directory for relative remote paths |
+| `agbridge pwd` | Print the current remote working directory |
 | `agbridge ls [-R] [--depth N] <path>` | List directory entries |
 | `agbridge cat [--offset N] [--limit N] <path>` | Read a file to stdout |
 | `agbridge stat <path>` | Show file metadata |
@@ -290,15 +305,15 @@ Output contract:
 | HMAC-SHA256 | CLI-client-to-gateway Route frame integrity using the API key |
 | Noise IK E2E | Inner CLI<->daemon payload confidentiality from the gateway |
 | Daemon client ACL | Optional client public-key allowlist on the daemon |
-| File path allowlists | `cat`, `ls`, `stat`, `grep`, `write`, `edit`, `put`, and `get` stay within enrolled paths |
+| OS file permissions | File and command operations run with the daemon OS user's permissions |
 | `exec_enabled` | `agbridge exec` is denied unless explicitly enabled for the daemon |
 | Env allowlist | Only configured environment variables are forwarded to remote subprocesses |
 | Non-root daemon | Daemon refuses to run as root outside tests |
 
-Important policy detail: file allowlists do not sandbox `exec`. When
-`exec_enabled` is true, the command runs as the daemon OS user and can
-access what that user can access. Use `agbridge caps` before assuming a
-path is or is not reachable.
+The daemon OS account sets the filesystem access boundary.
+`default_working_dir` sets the starting directory for relative paths.
+Use a dedicated account with the desired permissions or run the daemon
+in a container or VM to restrict the files and processes it can reach.
 
 ### E2E Modes
 
@@ -367,35 +382,43 @@ the CLI/daemon relay. `POST /v1/enroll` goes to the enrollment handler.
 
 ## Status
 
-Current release line: v0.0.2, CLI-first.
+Latest tagged release in this repository is v0.0.4. This guide also
+describes changes on the development branch.
+
+For a rolling upgrade to the session lifecycle changes, **upgrade
+daemons before the gateway**, then upgrade CLI clients. The updated
+gateway must recycle a legacy daemon's connection after each CLI
+session. Consecutive calls can return `daemon_offline` while the
+legacy daemon reconnects. The daemon-first order avoids this interval.
 
 | Area | Status |
 |---|---|
 | Core CLI/gateway/daemon relay | Shipped |
 | Noise IK E2E payload encryption | Shipped |
 | Enrollment and `state.json` UX | Shipped |
-| CLI tool surface (14 commands) | Shipped |
+| CLI tool surface | Shipped |
 | MCP stdio bridge | Removed in v0.0.2 |
-| Stateful tools (`port_forward`, `background_exec`, `kill_process`) | Deferred to v0.0.3 |
+| Stateful tools (`port_forward`, `background_exec`, `kill_process`) | Deferred |
 | Long-duration, multi-site uptime validation | Not complete |
 | seccomp/cgroup sandboxing | Deferred |
 | Windows daemon support | Deferred |
 
 ## Known Limitations
 
-- `port_forward`, background process management, and remote process kill
-  are not available in v0.0.2. They need a long-lived local process and
-  are planned for v0.0.3.
+- The CLI currently supports one-shot operations. Port forwarding and
+  background process management require a stateful client.
 - `agbridge exec` is non-interactive and does not provide a TTY.
-- One CLI client identity currently holds one active session at a time.
-  Run commands serially; concurrent calls may return
-  `concurrent_not_supported`.
+- Run commands for the same daemon serially. The gateway returns
+  `daemon_busy` for overlapping calls to one daemon. Calls to different
+  daemons can proceed independently.
+- Captured `exec` output is capped at 1 MiB per stream. JSON output
+  includes `truncated: true` when the cap drops output. An explicit
+  `--timeout` controls the overall call deadline, including connection
+  setup and result delivery.
 - E2E session keys are scoped to one WSS connection. Each one-shot CLI
   call creates a fresh connection and fresh session.
 - Widening daemon client pubkey allowlists requires re-enrolling or
   updating daemon state.
-- The daemon sandbox is policy-based and process-level. It is not a
-  seccomp/cgroup jail yet.
 
 ## License
 

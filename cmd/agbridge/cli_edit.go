@@ -26,13 +26,11 @@ func newEditCmd() *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			opts, err := loadOpts()
 			if err != nil {
-				printErrorJSON(cmd.ErrOrStderr(), "state_unreadable", err.Error(), false)
 				return err
 			}
 			if oldStr == "" {
 				err := fmt.Errorf("--old is required and must not be empty")
-				printErrorJSON(cmd.ErrOrStderr(), "bad_payload", err.Error(), false)
-				return err
+				return cliError("bad_payload", err.Error(), false)
 			}
 			return runEdit(cmd, args[0], oldStr, newStr, replaceAll, opts)
 		},
@@ -50,7 +48,6 @@ func runEdit(cmd *cobra.Command, path, oldStr, newStr string, replaceAll bool, o
 
 	resolved, err := resolveArg(ctx, opts, path)
 	if err != nil {
-		printErrorJSON(cmd.ErrOrStderr(), "working_dir_unavailable", err.Error(), true)
 		return err
 	}
 	path = resolved
@@ -65,18 +62,14 @@ func runEdit(cmd *cobra.Command, path, oldStr, newStr string, replaceAll bool, o
 		return c.Router().EditFileHandler(ctx, argsJSON)
 	})
 	if err != nil {
-		printErrorJSON(cmd.ErrOrStderr(), "network_lost", err.Error(), true)
-		return err
+		return callError(err, false)
 	}
 	rmap, ok := res.(map[string]any)
 	if !ok {
-		printErrorJSON(cmd.ErrOrStderr(), "protocol_error", "unexpected handler shape", false)
-		return fmt.Errorf("unexpected handler shape: %T", res)
+		return cliError("protocol_error", fmt.Sprintf("unexpected handler shape: %T", res), false)
 	}
 	if isErr, _ := rmap["isError"].(bool); isErr {
-		code, message := toolErrorFields(rmap)
-		printErrorJSON(cmd.ErrOrStderr(), code, message, false)
-		return fmt.Errorf("%s: %s", code, message)
+		return toolResultError(rmap, false)
 	}
 
 	meta, _ := rmap["_meta"].(map[string]any)

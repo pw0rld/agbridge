@@ -4,12 +4,12 @@ This walkthrough connects an AI assistant to a remote machine through
 agbridge:
 
 ```
-AI client -> agbridge bridge -> gateway -> agbridge daemon -> remote machine
+AI client -> agbridge CLI -> gateway <- agbridge daemon on the remote machine
 ```
 
-The bridge is a local stdio MCP server. The daemon runs on the machine
-where files, commands, and private services live. Both bridge and daemon
-dial the gateway outbound over TLS WebSocket.
+The AI assistant runs one agbridge command per action. The CLI and daemon
+both dial the gateway outbound over TLS WebSocket. Device enrollment
+uses the name `bridge` for the CLI role.
 
 ## 0. Before You Start
 
@@ -32,7 +32,7 @@ In the examples below:
 - Gateway config lives under `/etc/agbridge`.
 - The daemon is named `lab01`.
 - The bridge is named `peter-laptop`.
-- The daemon is allowed to operate under `/home/me/projects`.
+- The daemon advertises `/home/me/projects` as the starting directory.
 
 Commands that write under `/etc` or bind port 443 must run with the
 appropriate service permissions. Use `sudo`, a reverse proxy, or a
@@ -81,21 +81,28 @@ agbridge issue-token \
   --config /etc/agbridge/gateway.yaml \
   --role daemon \
   --name lab01 \
-  --allowed-paths /home/me/projects \
+  --default-working-dir /home/me/projects \
   --ttl 30 \
   --json
 ```
 
 The JSON output includes `token`, `gateway`, `expires_at`, and
 `paste_command`. Run the paste command on the daemon host, or run the
-equivalent command manually:
+equivalent command manually. The manual example leaves service startup
+to the next command.
 
 ```bash
 agbridge enroll \
   --gateway wss://gw.example.com/ \
   --token et_XXXXXXXXXXXXXXXXXX \
+  --no-start-service \
   --state-dir ~/.config/agbridge
 ```
+
+Add `--exec-enabled` when issuing the daemon token if the assistant should
+be able to run remote commands. The daemon runs as a non-root system
+account. That account's permissions determine which files it can access.
+`--default-working-dir` sets the starting directory for relative paths.
 
 Enrollment runs connectivity diagnostics, generates the daemon Noise key
 locally, exchanges the token for an API key and policy, then writes:
@@ -105,7 +112,7 @@ locally, exchanges the token for an API key and policy, then writes:
 ~/.config/agbridge/daemon_noise.key
 ```
 
-Start the daemon:
+If enrollment hasn't already started the daemon as a service, start it:
 
 ```bash
 agbridge daemon --state-dir ~/.config/agbridge
@@ -147,110 +154,29 @@ Bridge enrollment writes:
 ~/.config/agbridge/bridge_noise.key
 ```
 
-Do not start `agbridge bridge` by hand for normal use. Your MCP client
-will spawn it.
+## 4. Use the CLI
 
-## 4. Register the MCP Server
-
-The bridge is a stdio MCP server. Every MCP client needs:
-
-- Command: `agbridge`
-- Args: `bridge --state-dir <state-dir>`
-- Env: none
-
-### Codex CLI
-
-Append to `~/.codex/config.toml`:
-
-```toml
-[mcp_servers.agbridge]
-command = "agbridge"
-args = ["bridge", "--state-dir", "/home/peter/.config/agbridge"]
-```
-
-Restart Codex.
-
-### Claude Code
+Run these commands on the AI client host.
 
 ```bash
-claude mcp add agbridge agbridge -- bridge --state-dir /home/peter/.config/agbridge
+agbridge status
+agbridge caps
+agbridge pwd
+agbridge ls .
+agbridge grep "TODO" .
 ```
 
-Restart Claude Code or start a fresh session.
+Use `agbridge cd /home/me/projects/myrepo` to update the remote working
+directory for subsequent calls. If you enabled execution during daemon
+enrollment, you can run tests in that directory.
 
-### Cline, Continue, and Generic JSON Clients
-
-```json
-{
-  "mcpServers": {
-    "agbridge": {
-      "command": "agbridge",
-      "args": ["bridge", "--state-dir", "/home/peter/.config/agbridge"]
-    }
-  }
-}
+```bash
+agbridge exec -- go test ./...
 ```
 
-Restart the client so it reloads the MCP tool list.
-
-## 5. Try It
-
-Ask the AI client to list MCP tools. You should see tools like:
-
-```text
-capabilities
-exec
-exec_start / exec_status / exec_logs / exec_kill / exec_list
-read_file / write_file / edit_file
-search
-list_directory / stat
-upload / download
-port_forward / port_forward_list / port_forward_close
-```
-
-Useful first prompts:
-
-```text
-Use agbridge.capabilities and tell me what remote paths you can access.
-```
-
-```text
-Use agbridge.list_directory on /home/me/projects.
-```
-
-```text
-Use agbridge.search for "TODO" under /home/me/projects.
-```
-
-```text
-Use agbridge.exec to run "go test ./..." in /home/me/projects/myrepo.
-```
-
-## Tool Reference
-
-| Tool | Use it for | Notes |
-|---|---|---|
-| `capabilities` | Inspect daemon policy | Best first call in a new session |
-| `exec` | Run one command | Non-interactive; default timeout is 5 minutes |
-| `exec_start` / `_status` / `_logs` / `_kill` / `_list` | Manage background processes | For dev servers, watchers, and long-running jobs |
-| `read_file` | Read remote text or binary | Inline cap 10 MiB; supports `offset` and `limit` |
-| `write_file` | Write small files | Use `content` for text, `content_b64` for binary |
-| `edit_file` | Replace text in place | Atomic rewrite, backup retained |
-| `search` | Search file contents | Structured results; skips common cache/build dirs |
-| `list_directory` / `stat` | Inspect filesystem | Avoids shell quoting and output parsing |
-| `upload` | Send files to daemon | `local_path`, `url`, or inline `chunks`; cap 1 GiB |
-| `download` | Bring files back to bridge host | Use `dest_path` for files over 10 MiB |
-| `port_forward` / `_list` / `_close` | Forward local TCP to daemon side | Remote port denylist is enforced by daemon policy |
-
-## Progress Notifications
-
-`exec`, `read_file`, and `download` emit MCP
-`notifications/progress` events when the client supplies
-`_meta.progressToken`.
-
-File progress reports bytes received so far. Exec progress reports
-streamed output chunks. Clients that do not send a progress token get
-the same final results without progress events.
+Share the output of `agbridge ai-help` with your assistant and ask it to use
+agbridge from its shell. Each call starts a CLI subprocess. See the
+[README](README.md#cli-reference) for file reads, writes, and transfers.
 
 ## Troubleshooting
 
@@ -262,10 +188,11 @@ Pass the state directory explicitly:
 agbridge daemon --state-dir ~/.config/agbridge
 ```
 
-### Client says `tool not found`
+### Client says `agbridge: command not found`
 
-Restart the AI client. Most MCP clients read the tool list only at
-startup.
+Check that the binary is installed and its directory is on the PATH
+used by your assistant. Restart the client if it was already running
+when PATH changed.
 
 ### Daemon never reaches `handshake ok`
 
@@ -286,23 +213,17 @@ agbridge gateway-revoke --config /etc/agbridge/gateway.yaml --name lab01
 
 Then send SIGHUP to the running gateway process.
 
-### `path_forbidden`
+### A file operation fails
 
-The daemon policy does not allow that path. Use `capabilities` to inspect
-allowed paths, or issue a new daemon token with a narrower or wider
-policy and re-enroll the daemon.
+Check the daemon account's permissions on the remote path. Use
+`agbridge pwd` to see the base for relative paths and `agbridge caps` to
+inspect the daemon's advertised configuration.
 
 ### `exceeds_max_size`
 
-Inline results are capped:
-
-- `read_file`: 10 MiB
-- `write_file`: 10 MiB
-- inline `download`: 10 MiB
-- `exec` stdout and stderr: 10 MiB each on the bridge side
-
-For large reads, use `read_file` with `offset` and `limit`, or
-`download` with `dest_path`.
+`cat` and `write` have a 10 MiB inline cap. For larger reads, use
+`cat --offset N --limit N` or stream the file to disk with `get`. Use
+`put` to upload larger files. Both `get` and `put` have a 1 GiB limit.
 
 ### State Locations
 

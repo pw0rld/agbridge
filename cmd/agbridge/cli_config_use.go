@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/spf13/cobra"
@@ -18,16 +19,23 @@ func newConfigUseCmd() *cobra.Command {
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			path := stateJSONPath(g.stateDir)
-			st, err := state.LoadBridge(path)
+			err := state.UpdateBridge(path, func(st *state.BridgeState) error {
+				if _, ok := st.KnownDaemons[args[0]]; !ok {
+					return cliError("unknown_target", args[0], false)
+				}
+				st.DefaultTarget = args[0]
+				return nil
+			})
 			if err != nil {
-				return err
+				var typed commandError
+				if errors.As(err, &typed) {
+					return err
+				}
+				return cliError("state_update_failed", err.Error(), false)
 			}
-			if _, ok := st.KnownDaemons[args[0]]; !ok {
-				return fmt.Errorf("unknown_target: %s", args[0])
-			}
-			st.DefaultTarget = args[0]
-			if err := state.SaveBridge(path, st); err != nil {
-				return err
+			if g.json {
+				printJSON(cmd.OutOrStdout(), map[string]any{"default_target": args[0]})
+				return nil
 			}
 			fmt.Fprintf(cmd.OutOrStdout(), "default target: %s\n", args[0])
 			return nil

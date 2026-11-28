@@ -22,7 +22,6 @@ func newStatusCmd() *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			opts, err := loadOpts()
 			if err != nil {
-				printErrorJSON(cmd.ErrOrStderr(), "state_unreadable", err.Error(), false)
 				return err
 			}
 			return runStatus(cmd, opts)
@@ -56,8 +55,7 @@ func runStatus(cmd *cobra.Command, opts cliclient.Options) error {
 				"error":        err.Error(),
 			})
 		}
-		printErrorJSON(cmd.ErrOrStderr(), "handshake_failed", err.Error(), true)
-		return err
+		return callError(err, true)
 	}
 
 	handshakeMs := float64(elapsed.Microseconds()) / 1000.0

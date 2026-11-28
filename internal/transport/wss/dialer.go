@@ -15,7 +15,7 @@ func Dial(ctx context.Context, endpoint string, _ transport.Credentials, tlsCfg 
 		tlsCfg = tlsCfg.Clone()
 		tlsCfg.MinVersion = tls.VersionTLS13
 	}
-	dialer := websocket.Dialer{TLSClientConfig: tlsCfg}
+	dialer := websocket.Dialer{TLSClientConfig: tlsCfg, HandshakeTimeout: handshakeTimeout}
 	ws, _, err := dialer.DialContext(ctx, endpoint, nil)
 	if err != nil {
 		return nil, err

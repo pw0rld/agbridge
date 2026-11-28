@@ -14,6 +14,8 @@ const ProtocolVersion uint8 = 1
 const (
 	maxReqIDLen   = 1 << 16
 	maxPayloadLen = 1 << 26 // 64 MB
+	// MaxFrameBytes bounds the WebSocket message before decoding a frame.
+	MaxFrameBytes = 8 + maxReqIDLen - 1 + maxPayloadLen
 )
 
 var (
@@ -27,15 +29,20 @@ var (
 type FrameType uint8
 
 const (
-	FrameTypePing         FrameType = 1
-	FrameTypePong         FrameType = 2
-	FrameTypeError        FrameType = 3
-	FrameTypeHello        FrameType = 10
-	FrameTypeHelloAck     FrameType = 11
-	FrameTypeRoute        FrameType = 12
-	FrameTypeExecRequest  FrameType = 20
-	FrameTypeExecChunk    FrameType = 21
-	FrameTypeExecComplete FrameType = 22
+	FrameTypePing     FrameType = 1
+	FrameTypePong     FrameType = 2
+	FrameTypeError    FrameType = 3
+	FrameTypeHello    FrameType = 10
+	FrameTypeHelloAck FrameType = 11
+	FrameTypeRoute    FrameType = 12
+	// Session lifecycle frames are exchanged only by the gateway and a daemon
+	// that negotiated support. ReqID is the gateway's lease identifier.
+	FrameTypeSessionStart  FrameType = 13
+	FrameTypeSessionEnd    FrameType = 14
+	FrameTypeSessionEndAck FrameType = 15
+	FrameTypeExecRequest   FrameType = 20
+	FrameTypeExecChunk     FrameType = 21
+	FrameTypeExecComplete  FrameType = 22
 
 	FrameTypeFileReadRequest  FrameType = 30
 	FrameTypeFileWriteRequest FrameType = 31

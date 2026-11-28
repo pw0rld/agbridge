@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/pw0rld/agbridge/internal/config"
+	"github.com/pw0rld/agbridge/internal/tools"
 )
 
 // TestExecLiveAgainstFixture exercises the full ExecHandler round-trip
@@ -151,5 +152,56 @@ func TestParseEnvPairs(t *testing.T) {
 	}
 	if _, err := parseEnvPairs([]string{"BAREKEY"}); err == nil {
 		t.Errorf("expected error for bare key")
+	}
+}
+
+func TestExecTimeoutIncludesConnectionBudget(t *testing.T) {
+	cmd := newRootCmd()
+	execCmd, _, err := cmd.Find([]string{"exec"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := execCallTimeout(execCmd, 120000); got <= 120*time.Second {
+		t.Fatalf("default total timeout = %v; must exceed remote timeout", got)
+	}
+	// An explicit value equal to the root default still takes precedence.
+	if err := execCmd.ParseFlags([]string{"--timeout=60s"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := execCallTimeout(execCmd, 120000); got != 60*time.Second {
+		t.Fatalf("explicit total timeout = %v, want 60s", got)
+	}
+}
+
+func TestExecReportsTruncatedOutputAndExitCode(t *testing.T) {
+	env := setupPhase4(t, &config.DaemonConfig{
+		ExecEnabled:  true,
+		EnvAllowlist: []string{"PATH"},
+	})
+	old := g
+	g.timeout = 10 * time.Second
+	g.json = true
+	t.Cleanup(func() { g = old })
+
+	var out bytes.Buffer
+	cmd := newExecCmd()
+	cmd.SetOut(&out)
+	cmd.SetContext(env.ctx)
+	dir := t.TempDir()
+	// Two MiB of ASCII output exceed the one MiB daemon-side stream cap.
+	args := []string{"/bin/sh", "-c", "head -c 2097152 /dev/zero | tr '\\000' x; exit 7"}
+	if err := runExec(cmd, args, dir, nil, 5000, env.newCLIOpts()); err != nil {
+		t.Fatal(err)
+	}
+	var result struct {
+		Stdout    string `json:"stdout"`
+		ExitCode  int    `json:"exitcode"`
+		Truncated bool   `json:"truncated"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Stdout) != tools.MaxBytesPerStream || result.ExitCode != 7 || !result.Truncated {
+		t.Fatalf("received %d bytes, exit code %d, truncated %v", len(result.Stdout), result.ExitCode, result.Truncated)
 	}
 }

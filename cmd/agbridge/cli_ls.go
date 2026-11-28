@@ -40,7 +40,6 @@ func newLsCmd() *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			opts, err := loadOpts()
 			if err != nil {
-				printErrorJSON(cmd.ErrOrStderr(), "state_unreadable", err.Error(), false)
 				return err
 			}
 			arg := ""
@@ -63,7 +62,6 @@ func runLs(cmd *cobra.Command, root string, recursive bool, depth int, opts clic
 
 	resolved, err := resolveArg(ctx, opts, root)
 	if err != nil {
-		printErrorJSON(cmd.ErrOrStderr(), "working_dir_unavailable", err.Error(), true)
 		return err
 	}
 	root = resolved
@@ -82,7 +80,7 @@ func runLs(cmd *cobra.Command, root string, recursive bool, depth int, opts clic
 			}
 			rmap, ok := r.(map[string]any)
 			if !ok {
-				return nil, fmt.Errorf("ls: unexpected handler shape: %T", r)
+				return nil, cliError("protocol_error", fmt.Sprintf("ls: unexpected handler shape: %T", r), false)
 			}
 			if isErr, _ := rmap["isError"].(bool); isErr {
 				// Surface the first failing leaf and stop; partial results
@@ -114,13 +112,10 @@ func runLs(cmd *cobra.Command, root string, recursive bool, depth int, opts clic
 		return nil, nil
 	})
 	if err != nil {
-		printErrorJSON(cmd.ErrOrStderr(), "network_lost", err.Error(), true)
-		return err
+		return callError(err, true)
 	}
 	if errMap, ok := res.(map[string]any); ok && errMap != nil {
-		code, message := toolErrorFields(errMap)
-		printErrorJSON(cmd.ErrOrStderr(), code, message, false)
-		return fmt.Errorf("%s: %s", code, message)
+		return toolResultError(errMap, true)
 	}
 
 	if g.json {

@@ -36,6 +36,7 @@ func Listen(ctx context.Context, addr string, tlsCfg *tls.Config) (*Listener, er
 // (which receives a 404 for unknown paths).
 func ListenWithHandler(ctx context.Context, addr string, tlsCfg *tls.Config, extra http.Handler) (*Listener, error) {
 	if tlsCfg.MinVersion == 0 {
+		tlsCfg = tlsCfg.Clone()
 		tlsCfg.MinVersion = tls.VersionTLS13
 	}
 	ln, err := tls.Listen("tcp", addr, tlsCfg)
@@ -47,7 +48,7 @@ func ListenWithHandler(ctx context.Context, addr string, tlsCfg *tls.Config, ext
 		conns:   make(chan *Conn, 8),
 		closeCh: make(chan struct{}),
 	}
-	up := websocket.Upgrader{}
+	up := websocket.Upgrader{HandshakeTimeout: handshakeTimeout}
 	wsHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ws, err := up.Upgrade(w, r, nil)
 		if err != nil {
@@ -58,7 +59,7 @@ func ListenWithHandler(ctx context.Context, addr string, tlsCfg *tls.Config, ext
 		select {
 		case l.conns <- c:
 		case <-l.closeCh:
-			_ = ws.Close()
+			_ = c.Close()
 		}
 	})
 	root := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -72,7 +73,7 @@ func ListenWithHandler(ctx context.Context, addr string, tlsCfg *tls.Config, ext
 		}
 		http.NotFound(w, r)
 	})
-	l.httpSrv = &http.Server{Handler: root}
+	l.httpSrv = &http.Server{Handler: root, ReadHeaderTimeout: handshakeTimeout}
 	go l.httpSrv.Serve(ln)
 	return l, nil
 }

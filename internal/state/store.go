@@ -9,7 +9,46 @@ import (
 )
 
 // SaveBridge writes BridgeState to path atomically with 0600 perms.
-func SaveBridge(path string, s *BridgeState) error { return saveJSON(path, s) }
+func SaveBridge(path string, s *BridgeState) error {
+	return withBridgeLock(path, func() error { return saveJSON(path, s) })
+}
+
+// UpdateBridge reads and updates the latest persisted state under a
+// process-independent lock. The callback must keep network calls outside
+// the transaction.
+func UpdateBridge(path string, update func(*BridgeState) error) error {
+	return withBridgeLock(path, func() error {
+		s, err := LoadBridge(path)
+		if err != nil {
+			return err
+		}
+		s.migrateWorkingDirectory()
+		if err := update(s); err != nil {
+			return err
+		}
+		return saveJSON(path, s)
+	})
+}
+
+func withBridgeLock(path string, fn func() error) error {
+	if path == "" {
+		return errors.New("state: empty path")
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return fmt.Errorf("state: create bridge state directory: %w", err)
+	}
+	f, err := os.OpenFile(path+".lock", os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return fmt.Errorf("state: open bridge lock: %w", err)
+	}
+	defer f.Close()
+	// Lock the separate, stable file so replacement of state.json and process
+	// termination cannot leave behind an active lock or change its identity.
+	if err := lockBridgeFile(f); err != nil {
+		return fmt.Errorf("state: lock bridge state: %w", err)
+	}
+	return fn()
+}
 
 // SaveDaemon writes DaemonState atomically with 0600.
 func SaveDaemon(path string, s *DaemonState) error { return saveJSON(path, s) }

@@ -2,16 +2,18 @@ package cliclient
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"unicode/utf8"
 
 	"github.com/pw0rld/agbridge/internal/errcode"
 	"github.com/pw0rld/agbridge/internal/fileproto"
-	
 	"github.com/pw0rld/agbridge/internal/proto"
 )
 
@@ -24,6 +26,7 @@ type uploadArgs struct {
 	Mode           uint32   `json:"mode,omitempty"`
 	ExpectedSize   int64    `json:"expected_size,omitempty"`
 	ExpectedSha256 string   `json:"expected_sha256,omitempty"`
+	CreateMode     uint32   `json:"create_mode,omitempty"`
 }
 
 // UploadHandler transfers a file to the daemon. Source modes:
@@ -70,6 +73,7 @@ func (r *Router) UploadHandler(ctx context.Context, raw json.RawMessage) (any, e
 	reqJSON, _ := fileproto.UploadRequest{
 		DestPath:       args.DestPath,
 		Mode:           args.Mode,
+		CreateMode:     args.CreateMode,
 		Source:         daemonSource,
 		URL:            args.URL,
 		ExpectedSize:   args.ExpectedSize,
@@ -79,7 +83,7 @@ func (r *Router) UploadHandler(ctx context.Context, raw json.RawMessage) (any, e
 	ch := r.registerCall(reqID)
 	defer r.unregisterCall(reqID)
 	if err := r.sendInner(ctx, proto.Frame{Type: proto.FrameTypeUploadRequest, ReqID: reqID, Payload: reqJSON}); err != nil {
-		return mcpErrorResult(errcode.New("network_lost", err.Error())), nil
+		return mcpErrorResult(networkError(err)), nil
 	}
 
 	// For chunks source, stream the base64 chunks now. Last one with Eof=true.
@@ -91,7 +95,7 @@ func (r *Router) UploadHandler(ctx context.Context, raw json.RawMessage) (any, e
 			}
 			eof := i == len(args.ChunksB64)-1
 			if err := r.sendFileChunk(ctx, reqID, fileproto.FileChunk{Data: data, Eof: eof}); err != nil {
-				return mcpErrorResult(errcode.New("network_lost", err.Error())), nil
+				return mcpErrorResult(networkError(err)), nil
 			}
 		}
 	}
@@ -112,7 +116,7 @@ func (r *Router) UploadHandler(ctx context.Context, raw json.RawMessage) (any, e
 				copy(data, buf[:n])
 				eof := rerr == io.EOF
 				if err := r.sendFileChunk(ctx, reqID, fileproto.FileChunk{Data: data, Eof: eof}); err != nil {
-					return mcpErrorResult(errcode.New("network_lost", err.Error())), nil
+					return mcpErrorResult(networkError(err)), nil
 				}
 				if eof {
 					break
@@ -121,7 +125,7 @@ func (r *Router) UploadHandler(ctx context.Context, raw json.RawMessage) (any, e
 			if rerr == io.EOF {
 				// Zero-length file: send a single empty Eof chunk so daemon closes the write cleanly.
 				if err := r.sendFileChunk(ctx, reqID, fileproto.FileChunk{Eof: true}); err != nil {
-					return mcpErrorResult(errcode.New("network_lost", err.Error())), nil
+					return mcpErrorResult(networkError(err)), nil
 				}
 				break
 			}
@@ -133,10 +137,10 @@ func (r *Router) UploadHandler(ctx context.Context, raw json.RawMessage) (any, e
 
 	select {
 	case <-ctx.Done():
-		return mcpErrorResult(errcode.New("network_lost", "context cancelled")), nil
+		return mcpErrorResult(requestContextError(ctx)), nil
 	case f, ok := <-ch:
 		if !ok {
-			return mcpErrorResult(errcode.New("network_lost", "connection reset")), nil
+			return mcpErrorResult(r.closedCallError()), nil
 		}
 		switch f.Type {
 		case proto.FrameTypeFileComplete:
@@ -180,8 +184,8 @@ type downloadArgs struct {
 }
 
 // DownloadHandler streams a file from the daemon. With dest_path the
-// content is written straight to local disk and only metadata is
-// returned; without it, content is inlined (capped at 10 MB).
+// content is streamed into a local temporary file and committed after
+// verification. Without dest_path, content is inlined (capped at 10 MB).
 func (r *Router) DownloadHandler(ctx context.Context, raw json.RawMessage) (any, error) {
 	var args downloadArgs
 	if err := json.Unmarshal(raw, &args); err != nil {
@@ -198,34 +202,40 @@ func (r *Router) DownloadHandler(ctx context.Context, raw json.RawMessage) (any,
 	ch := r.registerCall(reqID)
 	defer r.unregisterCall(reqID)
 	if err := r.sendInner(ctx, proto.Frame{Type: proto.FrameTypeDownloadRequest, ReqID: reqID, Payload: reqJSON}); err != nil {
-		return mcpErrorResult(errcode.New("network_lost", err.Error())), nil
+		return mcpErrorResult(networkError(err)), nil
 	}
 
 	emit := EmitterFromContext(ctx)
 	var bytesReceived int64
 
-	// If dest_path supplied, stream to local file (no buffering all in
-	// memory). Otherwise buffer and return inline.
 	var (
-		f       *os.File
+		tmp     *os.File
+		tmpPath string
 		content []byte
 	)
+	hasher := sha256.New()
 	if args.DestPath != "" {
 		var err error
-		f, err = os.Create(args.DestPath)
+		tmp, err = os.CreateTemp(filepath.Dir(args.DestPath), ".agbridge-get-*")
 		if err != nil {
 			return mcpErrorResult(errcode.New("write_failed", err.Error())), nil
 		}
-		defer f.Close()
+		tmpPath = tmp.Name()
+		defer func() {
+			if tmpPath != "" {
+				_ = tmp.Close()
+				_ = os.Remove(tmpPath)
+			}
+		}()
 	}
 
 	for {
 		select {
 		case <-ctx.Done():
-			return mcpErrorResult(errcode.New("network_lost", "context cancelled")), nil
+			return mcpErrorResult(requestContextError(ctx)), nil
 		case fr, ok := <-ch:
 			if !ok {
-				return mcpErrorResult(errcode.New("network_lost", "connection reset")), nil
+				return mcpErrorResult(r.closedCallError()), nil
 			}
 			switch fr.Type {
 			case proto.FrameTypeFileChunk:
@@ -233,10 +243,11 @@ func (r *Router) DownloadHandler(ctx context.Context, raw json.RawMessage) (any,
 				if err != nil {
 					return mcpErrorResult(errcode.New("bad_payload", err.Error())), nil
 				}
-				if f != nil {
-					if _, err := f.Write(c.Data); err != nil {
+				if tmp != nil {
+					if _, err := tmp.Write(c.Data); err != nil {
 						return mcpErrorResult(errcode.New("write_failed", err.Error())), nil
 					}
+					_, _ = hasher.Write(c.Data)
 				} else {
 					if int64(len(content))+int64(len(c.Data)) > maxBufferedOutput {
 						return mcpErrorResult(errcode.New("exceeds_max_size",
@@ -267,7 +278,18 @@ func (r *Router) DownloadHandler(ctx context.Context, raw json.RawMessage) (any,
 					"src_path": args.SrcPath,
 				}
 				var text string
-				if args.DestPath != "" {
+				if tmp != nil {
+					if c.Size != bytesReceived {
+						msg := fmt.Sprintf("download: expected %d bytes, received %d", c.Size, bytesReceived)
+						return mcpErrorResult(errcode.New("size_mismatch", msg)), nil
+					}
+					if hex.EncodeToString(hasher.Sum(nil)) != c.Sha256 {
+						return mcpErrorResult(errcode.New("sha256_mismatch", "download: checksum verification failed")), nil
+					}
+					if err := commitDownload(ctx, tmp, args.DestPath); err != nil {
+						return mcpErrorResult(errcode.New("write_failed", err.Error())), nil
+					}
+					tmpPath = ""
 					meta["dest_path"] = args.DestPath
 					text = fmt.Sprintf("downloaded %d bytes to %s (sha256=%s)", c.Size, args.DestPath, c.Sha256)
 				} else if utf8.Valid(content) {
@@ -290,4 +312,26 @@ func (r *Router) DownloadHandler(ctx context.Context, raw json.RawMessage) (any,
 			}
 		}
 	}
+}
+
+func commitDownload(ctx context.Context, tmp *os.File, destPath string) error {
+	info, err := os.Lstat(destPath)
+	switch {
+	case err == nil && info.Mode().IsRegular():
+		if err := tmp.Chmod(info.Mode().Perm()); err != nil {
+			return err
+		}
+	case err != nil && !os.IsNotExist(err):
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), destPath)
 }

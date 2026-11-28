@@ -10,6 +10,13 @@ type Error struct {
 	Message string
 }
 
+func (e Error) Error() string {
+	if e.Message == "" || e.Message == e.Code {
+		return e.Code
+	}
+	return e.Code + ": " + e.Message
+}
+
 // FramePayload is the wire shape for FrameTypeError payloads. New daemons
 // emit JSON; old daemons emit raw code strings — decoders handle both.
 type FramePayload struct {
@@ -78,7 +85,7 @@ func classify(code string) (category string, retryable bool) {
 		return "auth", false
 	case "tool_forbidden", "path_forbidden", "port_forbidden", "daemon_not_allowed":
 		return "authz", false
-	case "network_lost", "daemon_offline", "daemon_send_failed", "daemon_recv_failed":
+	case "network_lost", "daemon_offline", "daemon_busy", "daemon_send_failed", "daemon_recv_failed", "session_replaced", "timeout":
 		return "network", true
 	case "exec_timeout":
 		return "exec", false

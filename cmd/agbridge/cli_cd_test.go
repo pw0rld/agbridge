@@ -47,8 +47,8 @@ func TestPwdBootstrapsFromCaps(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadBridge: %v", err)
 	}
-	if st.WorkingDir != tmpDir {
-		t.Fatalf("WorkingDir = %q, want %q", st.WorkingDir, tmpDir)
+	if got := st.WorkingDirectory(opts.Target); got != tmpDir {
+		t.Fatalf("WorkingDirectory = %q, want %q", got, tmpDir)
 	}
 }
 

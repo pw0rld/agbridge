@@ -176,7 +176,7 @@ Verify from another machine:
 
 Issue a daemon token (run on this gateway host):
   sudo agbridge issue-token --config $CONFIG_DIR/gateway.yaml \\
-    --role=daemon --name=lab01 --allowed-paths=/home/me/projects
+    --role=daemon --name=lab01 --default-working-dir=/home/me/projects
 
 Service control:
   sudo systemctl status agbridge

@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/pw0rld/agbridge/internal/fileproto"
@@ -147,5 +148,67 @@ func TestWriteFileAtomicOnSourceError(t *testing.T) {
 	got, _ := os.ReadFile(path)
 	if string(got) != "old" {
 		t.Errorf("target was overwritten: %q", got)
+	}
+}
+
+func TestWriteAndUploadDestinationMode(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires POSIX file permissions")
+	}
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name string
+		put  func(string, uint32) (fileproto.FileComplete, error)
+		mode os.FileMode
+	}{
+		{"write", func(path string, mode uint32) (fileproto.FileComplete, error) {
+			return WriteFile(ctx, fileproto.FileWriteRequest{Path: path, Mode: mode}, 1024, chunksFrom([]byte("new"), 3))
+		}, 0o644},
+		{"put", func(path string, mode uint32) (fileproto.FileComplete, error) {
+			req := fileproto.UploadRequest{DestPath: path, Mode: mode, CreateMode: 0o644, Source: "chunks"}
+			return UploadChunks(ctx, req, chunksFrom([]byte("new"), 3))
+		}, 0o644},
+		{"legacy upload", func(path string, mode uint32) (fileproto.FileComplete, error) {
+			req := fileproto.UploadRequest{DestPath: path, Mode: mode, Source: "chunks"}
+			return UploadChunks(ctx, req, chunksFrom([]byte("new"), 3))
+		}, 0o600},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "target")
+			readMode := func() os.FileMode {
+				t.Helper()
+				info, err := os.Stat(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return info.Mode().Perm()
+			}
+			write := func(mode uint32) {
+				t.Helper()
+				result, err := tc.put(path, mode)
+				if err != nil || result.Err != "" {
+					t.Fatalf("write: %+v, %v", result, err)
+				}
+			}
+
+			write(0)
+			if got := readMode(); got != tc.mode {
+				t.Errorf("new file mode = %o, want %o", got, tc.mode)
+			}
+			for _, mode := range []os.FileMode{0o600, 0o755} {
+				if err := os.Chmod(path, mode); err != nil {
+					t.Fatal(err)
+				}
+				write(0)
+				if got := readMode(); got != mode {
+					t.Errorf("replacement mode = %o, want %o", got, mode)
+				}
+			}
+			write(0o640)
+			if got := readMode(); got != 0o640 {
+				t.Errorf("explicit replacement mode = %o, want 640", got)
+			}
+		})
 	}
 }

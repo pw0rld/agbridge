@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -76,18 +77,19 @@ func newDaemonCmd() *cobra.Command {
 					return nil
 				}
 				var conn *wss.Conn
+				var lifecycle bool
 				if err := dialer.Loop(ctx, func(c context.Context) error {
-					cc, derr := daemonDialAndHandshake(c, cfg, tlsCfg)
+					cc, negotiated, derr := daemonDialAndHandshake(c, cfg, tlsCfg)
 					if derr != nil {
 						return derr
 					}
-					conn = cc
+					conn, lifecycle = cc, negotiated
 					return nil
 				}, dialer.Options{}); err != nil {
 					return nil
 				}
 				fmt.Fprintln(os.Stderr, "daemon: handshake ok, awaiting Route frames")
-				runDaemonSession(ctx, conn, cfg, deps)
+				runDaemonSession(ctx, conn, cfg, deps, lifecycle)
 				_ = conn.Close()
 				if ctx.Err() != nil {
 					return nil
@@ -152,27 +154,36 @@ func daemonConfigFromState(s *state.DaemonState) *config.DaemonConfig {
 
 // daemonDialAndHandshake dials the gateway and runs the daemon-side
 // handshake. On any failure the new conn is closed.
-func daemonDialAndHandshake(ctx context.Context, cfg *config.DaemonConfig, tlsCfg *tls.Config) (*wss.Conn, error) {
+func daemonDialAndHandshake(ctx context.Context, cfg *config.DaemonConfig, tlsCfg *tls.Config) (*wss.Conn, bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
 	conn, err := wss.Dial(ctx, cfg.GatewayURL, transport.Credentials{}, tlsCfg)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	hello := handshake.Hello{Role: "daemon", Name: cfg.DaemonName, Secret: cfg.RegistrationToken}
-	helloPayload, _ := hello.Encode()
+	hello := handshake.Hello{
+		Role: "daemon", Name: cfg.DaemonName, Secret: cfg.RegistrationToken,
+		SessionLifecycle: true,
+	}
+	helloPayload, err := hello.Encode()
+	if err != nil {
+		_ = conn.Close()
+		return nil, false, err
+	}
 	if err := conn.Send(ctx, proto.Frame{Type: proto.FrameTypeHello, Payload: helloPayload}); err != nil {
 		_ = conn.Close()
-		return nil, err
+		return nil, false, err
 	}
 	ack, err := conn.Recv(ctx)
 	if err != nil {
 		_ = conn.Close()
-		return nil, err
+		return nil, false, err
 	}
 	if ack.Type != proto.FrameTypeHelloAck {
 		_ = conn.Close()
-		return nil, fmt.Errorf("handshake nack: %v", ack.Type)
+		return nil, false, fmt.Errorf("handshake nack: %v %s", ack.Type, ack.Payload)
 	}
-	return conn, nil
+	return conn, string(ack.Payload) == handshake.SessionLifecycleV1, nil
 }
 
 // daemonE2EDeps is the cached E2E configuration shared across reconnects.
@@ -210,41 +221,85 @@ func loadDaemonE2EDeps(cfg *config.DaemonConfig) (*daemonE2EDeps, error) {
 	}, nil
 }
 
-// runDaemonSession dispatches Route frames on conn until Recv errors or the
-// parent ctx cancels. A per-session ctx is derived and cancelled before
-// return so in-flight tool goroutines (handleExec / handleWrite /
-// handleStreamOpen) exit promptly rather than leaking until parent cancel.
-//
-// gorilla/websocket.ReadMessage doesn't honor a Go ctx, so we install a
-// watchdog goroutine that closes the conn when sessionCtx cancels —
-// otherwise SIGTERM would leave the daemon parked in Recv until the next
-// frame arrived.
-func runDaemonSession(parent context.Context, conn *wss.Conn, cfg *config.DaemonConfig, deps *daemonE2EDeps) {
-	sessionCtx, cancel := context.WithCancel(parent)
+// runDaemonSession receives frames on the daemon's persistent gateway connection.
+// Each negotiated bridge lease has its own request context, channels, and Noise
+// state. A legacy gateway has no lifecycle frames, so its connection keeps the
+// previous connection-scoped behavior until a Noise handshake identifies
+// a new bridge session.
+func runDaemonSession(parent context.Context, conn *wss.Conn, cfg *config.DaemonConfig, deps *daemonE2EDeps, lifecycle bool) {
+	connCtx, cancel := context.WithCancel(parent)
 	defer cancel()
-	go func() {
-		<-sessionCtx.Done()
-		_ = conn.Close()
-	}()
-	state := &daemonState{
-		cfg:     cfg,
-		conn:    conn,
-		e2e:     deps,
-		writes:  make(map[string]*writeSlot),
-		streams: make(map[string]*streamSlot),
-		bgReg:   tools.NewBgRegistry(),
+	defer conn.Close()
+	bgReg := tools.NewBgRegistry()
+	newLease := func() *daemonState {
+		ctx, stop := context.WithCancel(connCtx)
+		return &daemonState{
+			ctx: ctx, cancel: stop, connCtx: connCtx, cfg: cfg, conn: conn, e2e: deps,
+			writes: make(map[string]*writeSlot), streams: make(map[string]*streamSlot), bgReg: bgReg,
+		}
 	}
+
+	var active *daemonState
+	var leaseID string
+	if !lifecycle {
+		active = newLease()
+	}
+	defer func() {
+		if active != nil {
+			active.cancel()
+		}
+	}()
+
 	for {
-		f, err := conn.Recv(sessionCtx)
+		f, err := conn.Recv(connCtx)
 		if err != nil {
 			return
 		}
 		switch f.Type {
+		case proto.FrameTypeSessionStart:
+			if !lifecycle || active != nil || f.ReqID == "" {
+				return
+			}
+			active, leaseID = newLease(), f.ReqID
+		case proto.FrameTypeSessionEnd:
+			if !lifecycle || active == nil || f.ReqID != leaseID {
+				return
+			}
+			if err := active.drain(); err != nil {
+				return
+			}
+			if err := conn.Send(connCtx, proto.Frame{Type: proto.FrameTypeSessionEndAck, ReqID: leaseID}); err != nil {
+				return
+			}
+			active = nil
 		case proto.FrameTypeNoiseInit:
-			state.handleNoiseInit(sessionCtx, f)
-			continue
+			if active == nil {
+				continue
+			}
+			candidate := active
+			if !lifecycle {
+				candidate = newLease()
+			}
+			response, accepted := candidate.prepareNoise(f)
+			if !lifecycle {
+				if accepted {
+					if err := active.drain(); err != nil {
+						candidate.cancel()
+						return
+					}
+					active = candidate
+				} else {
+					candidate.cancel()
+				}
+			}
+			if err := conn.Send(connCtx, response); err != nil {
+				return
+			}
 		case proto.FrameTypeRoute:
-			innerBytes, err := state.unwrapRoute(f.Payload)
+			if active == nil {
+				continue
+			}
+			innerBytes, err := active.unwrapRoute(f.Payload)
 			if err != nil {
 				continue
 			}
@@ -252,15 +307,49 @@ func runDaemonSession(parent context.Context, conn *wss.Conn, cfg *config.Daemon
 			if err != nil {
 				continue
 			}
-			state.dispatch(sessionCtx, inner)
-		default:
-			// ignore stray frames
+			active.started = true
+			active.dispatch(active.ctx, inner)
 		}
+	}
+}
+
+// drain cancels this lease's handlers and waits for their cleanup before
+// granting a new session. A stuck filesystem call must not block reconnect.
+func (s *daemonState) drain() error {
+	s.cancel()
+	ctx, cancel := context.WithTimeout(s.connCtx, 2*time.Second)
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		s.requests.Wait()
+		close(done)
+	}()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-done:
+		return nil
 	}
 }
 
 type writeSlot struct {
 	inbound chan fileproto.FileChunk
+	done    chan struct{}
+}
+
+const fileChunkIdleTimeout = time.Minute
+
+func (slot *writeSlot) nextChunk(ctx context.Context, timeout time.Duration) (fileproto.FileChunk, error) {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case c := <-slot.inbound:
+		return c, nil
+	case <-ctx.Done():
+		return fileproto.FileChunk{}, ctx.Err()
+	case <-timer.C:
+		return fileproto.FileChunk{}, context.DeadlineExceeded
+	}
 }
 
 type streamSlot struct {
@@ -269,16 +358,20 @@ type streamSlot struct {
 }
 
 type daemonState struct {
-	cfg     *config.DaemonConfig
-	conn    *wss.Conn
-	e2e     *daemonE2EDeps // nil when e2e_mode == "disabled"
-	mu      sync.Mutex
-	writes  map[string]*writeSlot
-	streams map[string]*streamSlot
-	bgReg   *tools.BgRegistry
+	ctx      context.Context
+	cancel   context.CancelFunc
+	connCtx  context.Context
+	requests sync.WaitGroup
+	started  bool // only the connection reader accesses this
+	cfg      *config.DaemonConfig
+	conn     *wss.Conn
+	e2e      *daemonE2EDeps // nil when e2e_mode == "disabled"
+	mu       sync.Mutex
+	writes   map[string]*writeSlot
+	streams  map[string]*streamSlot
+	bgReg    *tools.BgRegistry
 
-	// Active E2E session. v0.1.0 single-active-session per daemon conn
-	// (v0.0.8 will demux per-bridge by session_id when multi-bridge lands).
+	// Active E2E session for this lease.
 	sessionMu sync.Mutex
 	session   *e2e.Session
 	sessionID [8]byte
@@ -297,32 +390,41 @@ func (s *daemonState) dispatch(ctx context.Context, inner proto.Frame) {
 	case proto.FrameTypePing:
 		s.sendInner(ctx, proto.Frame{Type: proto.FrameTypePong, ReqID: inner.ReqID})
 	case proto.FrameTypeExecRequest:
-		go s.handleExec(ctx, inner)
+		s.requests.Go(func() { s.handleExec(ctx, inner) })
 	case proto.FrameTypeFileReadRequest:
-		go s.handleRead(ctx, inner)
+		s.requests.Go(func() { s.handleRead(ctx, inner) })
 	case proto.FrameTypeFileWriteRequest:
-		slot := s.beginWrite(inner.ReqID)
-		go s.handleWrite(ctx, inner, slot)
+		if slot := s.beginWrite(inner.ReqID); slot != nil {
+			s.requests.Go(func() { s.handleWrite(ctx, inner, slot) })
+		}
 	case proto.FrameTypeFileEditRequest:
-		go s.handleEdit(ctx, inner)
+		s.requests.Go(func() { s.handleEdit(ctx, inner) })
 	case proto.FrameTypeListDirRequest:
-		go s.handleListDir(ctx, inner)
+		s.requests.Go(func() { s.handleListDir(ctx, inner) })
 	case proto.FrameTypeStatRequest:
-		go s.handleStat(ctx, inner)
+		s.requests.Go(func() { s.handleStat(ctx, inner) })
 	case proto.FrameTypeUploadRequest:
-		// chunks source needs the writeSlot pre-registered so chunks
-		// that arrive concurrently can be delivered. URL source ignores
-		// it but harmless to allocate.
-		slot := s.beginWrite(inner.ReqID)
-		go s.handleUpload(ctx, inner, slot)
+		req, err := fileproto.DecodeUploadRequest(inner.Payload)
+		if err != nil {
+			s.requests.Go(func() { s.emitFileComplete(ctx, inner.ReqID, fileproto.FileComplete{Err: "bad_payload"}) })
+			return
+		}
+		var slot *writeSlot
+		if req.Source == "chunks" {
+			slot = s.beginWrite(inner.ReqID)
+			if slot == nil {
+				return
+			}
+		}
+		s.requests.Go(func() { s.handleUpload(ctx, inner.ReqID, req, slot) })
 	case proto.FrameTypeDownloadRequest:
-		go s.handleDownload(ctx, inner)
+		s.requests.Go(func() { s.handleDownload(ctx, inner) })
 	case proto.FrameTypeBgExecRequest:
-		go s.handleBgExec(ctx, inner)
+		s.requests.Go(func() { s.handleBgExec(ctx, inner) })
 	case proto.FrameTypeSearchRequest:
-		go s.handleSearch(ctx, inner)
+		s.requests.Go(func() { s.handleSearch(ctx, inner) })
 	case proto.FrameTypeCapabilitiesRequest:
-		go s.handleCapabilities(ctx, inner)
+		s.requests.Go(func() { s.handleCapabilities(ctx, inner) })
 	case proto.FrameTypeFileChunk:
 		s.deliverFileChunk(ctx, inner)
 	case proto.FrameTypeStreamOpen:
@@ -331,7 +433,7 @@ func (s *daemonState) dispatch(ctx context.Context, inner proto.Frame) {
 			return
 		}
 		slot, streamCtx := s.beginStream(ctx, req.StreamID)
-		go s.handleStreamOpen(streamCtx, req, slot)
+		s.requests.Go(func() { s.handleStreamOpen(streamCtx, req, slot) })
 	case proto.FrameTypeStreamData:
 		s.deliverStreamData(ctx, inner)
 	case proto.FrameTypeStreamClose:
@@ -349,6 +451,11 @@ func (s *daemonState) sendInner(ctx context.Context, inner proto.Frame) {
 	// consumption matches wire order. See sendMu comment on daemonState.
 	s.sendMu.Lock()
 	defer s.sendMu.Unlock()
+	// An old handler may still be unwinding. Check its context after taking
+	// the send lock rather than writing on behalf of the active lease.
+	if ctx.Err() != nil {
+		return
+	}
 
 	s.sessionMu.Lock()
 	sess := s.session
@@ -367,7 +474,9 @@ func (s *daemonState) sendInner(ctx context.Context, inner proto.Frame) {
 	} else {
 		payload = encoded
 	}
-	_ = s.conn.Send(ctx, proto.Frame{Type: proto.FrameTypeRoute, Payload: payload})
+	// Keep an in-progress write on the persistent connection. end waits for
+	// handlers before acknowledging; a blocked write is bounded by transport.
+	_ = s.conn.Send(s.connCtx, proto.Frame{Type: proto.FrameTypeRoute, Payload: payload})
 }
 
 // unwrapRoute extracts the inner frame bytes from a Route payload. If a
@@ -401,43 +510,40 @@ func (s *daemonState) unwrapRoute(payload []byte) ([]byte, error) {
 	return plain, nil
 }
 
-// handleNoiseInit runs the responder side of Noise IK. On success it
-// installs the resulting Session for subsequent Route frames. On any
-// failure it returns an opaque "handshake_failed" Error frame (detailed
-// reason is logged locally only to avoid leaking ACL info).
-func (s *daemonState) handleNoiseInit(ctx context.Context, f proto.Frame) {
+// prepareNoise initializes the Noise session before any route frames are
+// dispatched. The reader sends the response only after any previous lease
+// has stopped, preserving the session's identity for every handler.
+func (s *daemonState) prepareNoise(f proto.Frame) (proto.Frame, bool) {
+	fail := proto.Frame{Type: proto.FrameTypeError, ReqID: f.ReqID, Payload: []byte("handshake_failed")}
+	if s.started || s.session != nil {
+		return fail, false
+	}
 	if s.e2e == nil {
-		_ = s.conn.Send(ctx, proto.Frame{Type: proto.FrameTypeError, ReqID: f.ReqID, Payload: []byte("e2e_disabled")})
-		return
+		return proto.Frame{Type: proto.FrameTypeError, ReqID: f.ReqID, Payload: []byte("e2e_disabled")}, false
 	}
 	sidBytes, err := hex.DecodeString(f.ReqID)
 	if err != nil || len(sidBytes) != 8 {
 		fmt.Fprintf(os.Stderr, "daemon: NoiseInit bad sid: %v\n", err)
-		_ = s.conn.Send(ctx, proto.Frame{Type: proto.FrameTypeError, ReqID: f.ReqID, Payload: []byte("handshake_failed")})
-		return
+		return fail, false
 	}
 	resp, err := e2e.NewResponder(s.e2e.noiseKey, s.e2e.prologue)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "daemon: NewResponder: %v\n", err)
-		_ = s.conn.Send(ctx, proto.Frame{Type: proto.FrameTypeError, ReqID: f.ReqID, Payload: []byte("handshake_failed")})
-		return
+		return fail, false
 	}
 	peer, err := resp.ReadMessage1(f.Payload)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "daemon: NoiseInit ReadMessage1: %v\n", err)
-		_ = s.conn.Send(ctx, proto.Frame{Type: proto.FrameTypeError, ReqID: f.ReqID, Payload: []byte("handshake_failed")})
-		return
+		return fail, false
 	}
 	if !s.peerAllowed(peer) {
 		fmt.Fprintf(os.Stderr, "daemon: NoiseInit peer not in allowlist\n")
-		_ = s.conn.Send(ctx, proto.Frame{Type: proto.FrameTypeError, ReqID: f.ReqID, Payload: []byte("handshake_failed")})
-		return
+		return fail, false
 	}
 	msg2, sess, err := resp.WriteMessage2()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "daemon: WriteMessage2: %v\n", err)
-		_ = s.conn.Send(ctx, proto.Frame{Type: proto.FrameTypeError, ReqID: f.ReqID, Payload: []byte("handshake_failed")})
-		return
+		return fail, false
 	}
 	var sid [8]byte
 	copy(sid[:], sidBytes)
@@ -447,7 +553,7 @@ func (s *daemonState) handleNoiseInit(ctx context.Context, f proto.Frame) {
 	s.sessionID = sid
 	s.sessionMu.Unlock()
 
-	_ = s.conn.Send(ctx, proto.Frame{Type: proto.FrameTypeNoiseResp, ReqID: f.ReqID, Payload: msg2})
+	return proto.Frame{Type: proto.FrameTypeNoiseResp, ReqID: f.ReqID, Payload: msg2}, true
 }
 
 func (s *daemonState) peerAllowed(peer []byte) bool {
@@ -520,7 +626,7 @@ func (s *daemonState) handleListDir(ctx context.Context, inner proto.Frame) {
 		s.sendInner(ctx, proto.Frame{Type: proto.FrameTypeListDirResponse, ReqID: inner.ReqID, Payload: payload})
 		return
 	}
-	resp := tools.ListDirectory(req)
+	resp := tools.ListDirectoryContext(ctx, req)
 	payload, _ := resp.Encode()
 	s.sendInner(ctx, proto.Frame{Type: proto.FrameTypeListDirResponse, ReqID: inner.ReqID, Payload: payload})
 }
@@ -537,29 +643,15 @@ func (s *daemonState) handleStat(ctx context.Context, inner proto.Frame) {
 	s.sendInner(ctx, proto.Frame{Type: proto.FrameTypeStatResponse, ReqID: inner.ReqID, Payload: payload})
 }
 
-func (s *daemonState) handleUpload(ctx context.Context, inner proto.Frame, slot *writeSlot) {
-	defer func() {
-		s.mu.Lock()
-		delete(s.writes, inner.ReqID)
-		s.mu.Unlock()
-	}()
-	req, err := fileproto.DecodeUploadRequest(inner.Payload)
-	if err != nil {
-		s.emitFileComplete(ctx, inner.ReqID, fileproto.FileComplete{Err: "bad_payload"})
-		return
-	}
+func (s *daemonState) handleUpload(ctx context.Context, reqID string, req fileproto.UploadRequest, slot *writeSlot) {
 	var complete fileproto.FileComplete
 	switch req.Source {
 	case "chunks":
 		next := func() (fileproto.FileChunk, error) {
-			select {
-			case c := <-slot.inbound:
-				return c, nil
-			case <-ctx.Done():
-				return fileproto.FileChunk{}, ctx.Err()
-			}
+			return slot.nextChunk(ctx, fileChunkIdleTimeout)
 		}
 		complete, _ = tools.UploadChunks(ctx, req, next)
+		s.endWrite(reqID, slot)
 	case "url":
 		complete, _ = tools.UploadURL(ctx, req)
 	default:
@@ -568,7 +660,7 @@ func (s *daemonState) handleUpload(ctx context.Context, inner proto.Frame, slot 
 			ErrDetail: "source must be 'chunks' or 'url', got " + req.Source,
 		}
 	}
-	s.emitFileComplete(ctx, inner.ReqID, complete)
+	s.emitFileComplete(ctx, reqID, complete)
 }
 
 func (s *daemonState) handleDownload(ctx context.Context, inner proto.Frame) {
@@ -594,7 +686,7 @@ func (s *daemonState) handleSearch(ctx context.Context, inner proto.Frame) {
 		s.sendInner(ctx, proto.Frame{Type: proto.FrameTypeSearchResponse, ReqID: inner.ReqID, Payload: payload})
 		return
 	}
-	resp := tools.Search(req)
+	resp := tools.SearchContext(ctx, req)
 	payload, _ := resp.Encode()
 	s.sendInner(ctx, proto.Frame{Type: proto.FrameTypeSearchResponse, ReqID: inner.ReqID, Payload: payload})
 }
@@ -651,33 +743,37 @@ func (s *daemonState) handleRead(ctx context.Context, inner proto.Frame) {
 }
 
 func (s *daemonState) beginWrite(reqID string) *writeSlot {
-	slot := &writeSlot{inbound: make(chan fileproto.FileChunk, 8)}
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.writes[reqID] != nil {
+		return nil
+	}
+	slot := &writeSlot{inbound: make(chan fileproto.FileChunk, 8), done: make(chan struct{})}
 	s.writes[reqID] = slot
-	s.mu.Unlock()
 	return slot
 }
 
+func (s *daemonState) endWrite(reqID string, slot *writeSlot) {
+	close(slot.done)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.writes[reqID] == slot {
+		delete(s.writes, reqID)
+	}
+}
+
 func (s *daemonState) handleWrite(ctx context.Context, inner proto.Frame, slot *writeSlot) {
-	defer func() {
-		s.mu.Lock()
-		delete(s.writes, inner.ReqID)
-		s.mu.Unlock()
-	}()
 	req, err := fileproto.DecodeFileWriteRequest(inner.Payload)
 	if err != nil {
+		s.endWrite(inner.ReqID, slot)
 		s.emitFileComplete(ctx, inner.ReqID, fileproto.FileComplete{Err: "bad_payload"})
 		return
 	}
 	next := func() (fileproto.FileChunk, error) {
-		select {
-		case c := <-slot.inbound:
-			return c, nil
-		case <-ctx.Done():
-			return fileproto.FileChunk{}, ctx.Err()
-		}
+		return slot.nextChunk(ctx, fileChunkIdleTimeout)
 	}
 	complete, _ := tools.WriteFile(ctx, req, maxFileBytes, next)
+	s.endWrite(inner.ReqID, slot)
 	s.emitFileComplete(ctx, inner.ReqID, complete)
 }
 
@@ -699,6 +795,7 @@ func (s *daemonState) deliverFileChunk(ctx context.Context, inner proto.Frame) {
 	}
 	select {
 	case slot.inbound <- c:
+	case <-slot.done:
 	case <-ctx.Done():
 	}
 }

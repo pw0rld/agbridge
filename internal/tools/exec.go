@@ -16,7 +16,7 @@ import (
 	"github.com/pw0rld/agbridge/internal/execproto"
 )
 
-// MaxBytesPerStream caps stdout / stderr per request. Phase 4 will raise to 10 MB.
+// MaxBytesPerStream caps each subprocess output stream per request.
 const MaxBytesPerStream = 1 << 20 // 1 MB
 
 // ErrExecDisabled is returned when the daemon's exec capability is off.
@@ -38,11 +38,7 @@ func Exec(ctx context.Context, req execproto.ExecRequest, execEnabled bool, envA
 	if !execEnabled {
 		return execproto.ExecComplete{}, ErrExecDisabled
 	}
-	timeout := time.Duration(req.TimeoutMs) * time.Millisecond
-	if timeout <= 0 {
-		timeout = 5 * time.Minute
-	}
-	cctx, cancel := context.WithTimeout(ctx, timeout)
+	cctx, cancel := context.WithTimeout(ctx, req.Timeout())
 	defer cancel()
 
 	cmd := exec.CommandContext(cctx, req.Cmd, req.Args...)
@@ -79,9 +75,16 @@ func Exec(ctx context.Context, req execproto.ExecRequest, execEnabled bool, envA
 	}
 
 	var wg sync.WaitGroup
+	var stdoutTruncated, stderrTruncated bool
 	wg.Add(2)
-	go streamChunks(&wg, stdout, "stdout", onChunk)
-	go streamChunks(&wg, stderr, "stderr", onChunk)
+	go func() {
+		defer wg.Done()
+		stdoutTruncated = streamChunks(stdout, "stdout", onChunk)
+	}()
+	go func() {
+		defer wg.Done()
+		stderrTruncated = streamChunks(stderr, "stderr", onChunk)
+	}()
 
 	// Drain pipes before cmd.Wait — Wait closes parent pipe ends, so calling
 	// it before goroutines reach EOF can truncate fast-exiting commands.
@@ -92,6 +95,7 @@ func Exec(ctx context.Context, req execproto.ExecRequest, execEnabled bool, envA
 	complete := execproto.ExecComplete{
 		DurationMs: int(dur / time.Millisecond),
 		TimedOut:   cctx.Err() == context.DeadlineExceeded,
+		Truncated:  stdoutTruncated || stderrTruncated,
 	}
 	if waitErr != nil {
 		var ee *exec.ExitError
@@ -129,8 +133,7 @@ func buildEnv(allow []string, extra map[string]string) []string {
 
 const chunkSize = 64 * 1024
 
-func streamChunks(wg *sync.WaitGroup, r io.Reader, name string, onChunk OnChunk) {
-	defer wg.Done()
+func streamChunks(r io.Reader, name string, onChunk OnChunk) bool {
 	buf := make([]byte, chunkSize)
 	var total int
 	for {
@@ -142,10 +145,9 @@ func streamChunks(wg *sync.WaitGroup, r io.Reader, name string, onChunk OnChunk)
 					data := make([]byte, n)
 					copy(data, buf[:n])
 					onChunk(execproto.ExecChunk{Stream: name, Data: data})
-					total += n
 				}
 				_, _ = io.Copy(io.Discard, r)
-				return
+				return true
 			}
 			data := make([]byte, n)
 			copy(data, buf[:n])
@@ -153,7 +155,7 @@ func streamChunks(wg *sync.WaitGroup, r io.Reader, name string, onChunk OnChunk)
 			total += n
 		}
 		if err != nil {
-			return
+			return false
 		}
 	}
 }

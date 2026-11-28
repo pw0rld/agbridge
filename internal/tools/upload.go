@@ -29,7 +29,7 @@ const UploadHTTPTimeout = 5 * time.Minute
 // Same atomic-temp+rename + sha256 semantics as WriteFile but caps at
 // UploadMaxBytes and validates optional ExpectedSha256.
 func UploadChunks(ctx context.Context, req fileproto.UploadRequest, nextChunk ChunkSource) (fileproto.FileComplete, error) {
-	tmp, tmpPath, err := openUploadTemp(req.DestPath, req.Mode)
+	tmp, tmpPath, err := openUploadTemp(req.DestPath)
 	if err != nil {
 		return fileproto.FileComplete{Err: "tmp_create_failed", ErrDetail: err.Error()}, nil
 	}
@@ -46,7 +46,7 @@ func UploadChunks(ctx context.Context, req fileproto.UploadRequest, nextChunk Ch
 		if srcErr != nil {
 			_ = tmp.Close()
 			_ = os.Remove(tmpPath)
-			return fileproto.FileComplete{Size: total, Err: fmt.Sprintf("source_error: %v", srcErr)}, nil
+			return chunkSourceFailure(total, srcErr), nil
 		}
 		if len(c.Data) > 0 {
 			if total+int64(len(c.Data)) > UploadMaxBytes {
@@ -68,7 +68,7 @@ func UploadChunks(ctx context.Context, req fileproto.UploadRequest, nextChunk Ch
 		}
 	}
 
-	return finalizeUpload(tmp, tmpPath, req.DestPath, req.Mode, total, hasher, req.ExpectedSize, req.ExpectedSha256)
+	return finalizeUpload(ctx, tmp, req, total, hasher)
 }
 
 // UploadURL has the daemon fetch the URL and stream the body to the
@@ -95,7 +95,7 @@ func UploadURL(ctx context.Context, req fileproto.UploadRequest) (fileproto.File
 			ErrDetail: fmt.Sprintf("HTTP %d from upstream", resp.StatusCode)}, nil
 	}
 
-	tmp, tmpPath, err := openUploadTemp(req.DestPath, req.Mode)
+	tmp, tmpPath, err := openUploadTemp(req.DestPath)
 	if err != nil {
 		return fileproto.FileComplete{Err: "tmp_create_failed", ErrDetail: err.Error()}, nil
 	}
@@ -117,10 +117,10 @@ func UploadURL(ctx context.Context, req fileproto.UploadRequest) (fileproto.File
 			ErrDetail: fmt.Sprintf("URL response > %d byte upload cap", UploadMaxBytes)}, nil
 	}
 
-	return finalizeUpload(tmp, tmpPath, req.DestPath, req.Mode, n, hasher, req.ExpectedSize, req.ExpectedSha256)
+	return finalizeUpload(httpCtx, tmp, req, n, hasher)
 }
 
-func openUploadTemp(destPath string, mode uint32) (*os.File, string, error) {
+func openUploadTemp(destPath string) (*os.File, string, error) {
 	dir := filepath.Dir(destPath)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, "", err
@@ -129,44 +129,56 @@ func openUploadTemp(destPath string, mode uint32) (*os.File, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	if mode != 0 {
-		_ = os.Chmod(tmp.Name(), os.FileMode(mode))
-	}
 	return tmp, tmp.Name(), nil
 }
 
-func finalizeUpload(tmp *os.File, tmpPath, destPath string, mode uint32, total int64, hasher hashWriter, expSize int64, expSha string) (fileproto.FileComplete, error) {
+func finalizeUpload(ctx context.Context, tmp *os.File, req fileproto.UploadRequest, total int64, hasher hashWriter) (fileproto.FileComplete, error) {
+	tmpPath := tmp.Name()
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tmp.Close()
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	sum := hex.EncodeToString(hasher.Sum(nil))
+	if req.ExpectedSha256 != "" && sum != req.ExpectedSha256 {
+		return fileproto.FileComplete{
+			Size: total, Err: "sha256_mismatch",
+			ErrDetail: fmt.Sprintf("expected %s got %s", req.ExpectedSha256, sum),
+		}, nil
+	}
+	if req.ExpectedSize > 0 && req.ExpectedSize != total {
+		return fileproto.FileComplete{
+			Size: total, Err: "size_mismatch",
+			ErrDetail: fmt.Sprintf("expected %d got %d", req.ExpectedSize, total),
+		}, nil
+	}
+	createMode := os.FileMode(req.CreateMode).Perm()
+	if createMode == 0 {
+		createMode = 0o600
+	}
+	mode, err := replacementMode(req.DestPath, req.Mode, createMode)
+	if err != nil {
+		return fileproto.FileComplete{Size: total, Err: "stat_failed", ErrDetail: err.Error()}, nil
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		return fileproto.FileComplete{Size: total, Err: "chmod_failed", ErrDetail: err.Error()}, nil
+	}
 	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
 		return fileproto.FileComplete{Size: total, Err: "write_failed", ErrDetail: err.Error()}, nil
 	}
 	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpPath)
 		return fileproto.FileComplete{Size: total, Err: "close_failed", ErrDetail: err.Error()}, nil
 	}
-	sum := hex.EncodeToString(hasher.Sum(nil))
-	if expSha != "" && sum != expSha {
-		_ = os.Remove(tmpPath)
-		return fileproto.FileComplete{
-			Size: total, Err: "sha256_mismatch",
-			ErrDetail: fmt.Sprintf("expected %s got %s", expSha, sum),
-		}, nil
+	if err := ctx.Err(); err != nil {
+		return fileproto.FileComplete{}, err
 	}
-	if expSize > 0 && expSize != total {
-		_ = os.Remove(tmpPath)
-		return fileproto.FileComplete{
-			Size: total, Err: "size_mismatch",
-			ErrDetail: fmt.Sprintf("expected %d got %d", expSize, total),
-		}, nil
-	}
-	if mode != 0 {
-		_ = os.Chmod(tmpPath, os.FileMode(mode))
-	}
-	if err := os.Rename(tmpPath, destPath); err != nil {
-		_ = os.Remove(tmpPath)
+	if err := os.Rename(tmpPath, req.DestPath); err != nil {
 		return fileproto.FileComplete{Size: total, Err: "rename_failed", ErrDetail: err.Error()}, nil
 	}
+	committed = true
 	return fileproto.FileComplete{Size: total, Sha256: sum}, nil
 }
 

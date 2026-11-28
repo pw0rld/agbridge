@@ -3,7 +3,11 @@
 // on the wire (encoding/json's []byte handling).
 package execproto
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"math"
+	"time"
+)
 
 // ExecRequest is the bridge → daemon command-run request.
 type ExecRequest struct {
@@ -12,6 +16,18 @@ type ExecRequest struct {
 	Cwd       string            `json:"cwd"`
 	Env       map[string]string `json:"env,omitempty"`
 	TimeoutMs int               `json:"timeout_ms,omitempty"`
+}
+
+// Timeout returns the effective daemon execution deadline.
+func (r ExecRequest) Timeout() time.Duration {
+	switch {
+	case r.TimeoutMs <= 0:
+		return 5 * time.Minute
+	case int64(r.TimeoutMs) > math.MaxInt64/int64(time.Millisecond):
+		return time.Duration(math.MaxInt64)
+	default:
+		return time.Duration(r.TimeoutMs) * time.Millisecond
+	}
 }
 
 // ExecChunk is a slice of stdout or stderr streaming from daemon → bridge.

@@ -10,7 +10,6 @@ import (
 
 	"github.com/pw0rld/agbridge/internal/errcode"
 	"github.com/pw0rld/agbridge/internal/execproto"
-	
 	"github.com/pw0rld/agbridge/internal/proto"
 )
 
@@ -43,17 +42,18 @@ func (r *Router) ExecHandler(ctx context.Context, raw json.RawMessage) (any, err
 	defer r.unregisterCall(reqID)
 
 	if err := r.sendInner(ctx, proto.Frame{Type: proto.FrameTypeExecRequest, ReqID: reqID, Payload: reqJSON}); err != nil {
-		return mcpErrorResult(errcode.New("network_lost", err.Error())), nil
+		return mcpErrorResult(networkError(err)), nil
 	}
 
 	var stdout, stderr strings.Builder
+	var truncated bool
 	for {
 		select {
 		case <-ctx.Done():
-			return mcpErrorResult(errcode.New("network_lost", "context cancelled")), nil
+			return mcpErrorResult(requestContextError(ctx)), nil
 		case f, ok := <-ch:
 			if !ok {
-				return mcpErrorResult(errcode.New("network_lost", "connection reset")), nil
+				return mcpErrorResult(r.closedCallError()), nil
 			}
 			switch f.Type {
 			case proto.FrameTypeExecChunk:
@@ -66,6 +66,7 @@ func (r *Router) ExecHandler(ctx context.Context, raw json.RawMessage) (any, err
 					dst = &stderr
 				}
 				if int64(dst.Len())+int64(len(c.Data)) > maxBufferedOutput {
+					truncated = true
 					n := maxBufferedOutput - int64(dst.Len())
 					if n > 0 {
 						dst.Write(c.Data[:int(n)])
@@ -82,6 +83,7 @@ func (r *Router) ExecHandler(ctx context.Context, raw json.RawMessage) (any, err
 				if err != nil {
 					return mcpErrorResult(errcode.New("bad_payload", err.Error())), nil
 				}
+				c.Truncated = c.Truncated || truncated
 				return buildExecResult(stdout.String(), stderr.String(), c), nil
 			case proto.FrameTypeError:
 				code, detail := errcode.DecodeFramePayload(f.Payload)

@@ -25,26 +25,23 @@ func newPutCmd() *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			opts, err := loadOpts()
 			if err != nil {
-				printErrorJSON(cmd.ErrOrStderr(), "state_unreadable", err.Error(), false)
 				return err
 			}
 			mode, err := parseMode(modeStr)
 			if err != nil {
-				printErrorJSON(cmd.ErrOrStderr(), "bad_payload", err.Error(), false)
-				return err
+				return cliError("bad_payload", err.Error(), false)
 			}
 			return runPut(cmd, args[0], args[1], mode, opts)
 		},
 	}
-	cmd.Flags().StringVar(&modeStr, "mode", "0644", "file mode (octal, e.g. 0644); 0 = daemon default")
+	cmd.Flags().StringVar(&modeStr, "mode", "", "file mode in octal; default preserves the existing mode or uses 0644 for a new file")
 	// TODO(v0.0.3): wire --progress to a byte counter on stderr.
 	cmd.Flags().BoolVar(&progress, "progress", false, "(placeholder) show byte counter on stderr")
 	return cmd
 }
 
 // parseMode accepts "0644", "644", "0", or "" and returns the parsed
-// octal mode. Empty or "0" means "use daemon default" — the field is
-// omitted from the JSON args so handler-side zero-handling kicks in.
+// octal mode. Empty or "0" requests the daemon's mode policy.
 func parseMode(s string) (uint32, error) {
 	if s == "" || s == "0" {
 		return 0, nil
@@ -63,7 +60,6 @@ func runPut(cmd *cobra.Command, localPath, remotePath string, mode uint32, opts 
 
 	resolved, err := resolveArg(ctx, opts, remotePath)
 	if err != nil {
-		printErrorJSON(cmd.ErrOrStderr(), "working_dir_unavailable", err.Error(), true)
 		return err
 	}
 	remotePath = resolved
@@ -76,23 +72,21 @@ func runPut(cmd *cobra.Command, localPath, remotePath string, mode uint32, opts 
 		}
 		if mode != 0 {
 			argsMap["mode"] = mode
+		} else if !cmd.Flags().Changed("mode") {
+			argsMap["create_mode"] = 0o644
 		}
 		argsJSON, _ := json.Marshal(argsMap)
 		return c.Router().UploadHandler(ctx, argsJSON)
 	})
 	if err != nil {
-		printErrorJSON(cmd.ErrOrStderr(), "network_lost", err.Error(), true)
-		return err
+		return callError(err, false)
 	}
 	rmap, ok := res.(map[string]any)
 	if !ok {
-		printErrorJSON(cmd.ErrOrStderr(), "protocol_error", "unexpected handler shape", false)
-		return fmt.Errorf("unexpected handler shape: %T", res)
+		return cliError("protocol_error", fmt.Sprintf("unexpected handler shape: %T", res), false)
 	}
 	if isErr, _ := rmap["isError"].(bool); isErr {
-		code, message := toolErrorFields(rmap)
-		printErrorJSON(cmd.ErrOrStderr(), code, message, false)
-		return fmt.Errorf("%s: %s", code, message)
+		return toolResultError(rmap, false)
 	}
 
 	meta, _ := rmap["_meta"].(map[string]any)

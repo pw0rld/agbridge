@@ -3,6 +3,7 @@
 package handshake
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 )
@@ -10,13 +11,18 @@ import (
 // Hello is the first message sent by bridge or daemon over a freshly
 // dialed WSS connection.
 type Hello struct {
-	Role         string // "bridge" | "daemon"
-	Name         string
-	Secret       string // API key (bridge) or registration token (daemon)
-	TargetDaemon string // bridge only; daemon leaves empty
+	Role             string // "bridge" | "daemon"
+	Name             string
+	Secret           string // API key (bridge) or registration token (daemon)
+	TargetDaemon     string // bridge only; daemon leaves empty
+	SessionLifecycle bool   // daemon only; supports bridge-session start/end notifications
 }
 
 var ErrHelloMalformed = errors.New("handshake: hello payload malformed")
+
+// SessionLifecycleV1 is the optional daemon Hello suffix and HelloAck payload
+// that negotiates scoped bridge sessions. Legacy Hello decoders ignore suffixes.
+const SessionLifecycleV1 = "session-lifecycle-v1"
 
 const (
 	maxStrU8  = 1 << 8
@@ -44,6 +50,9 @@ func (h Hello) Encode() ([]byte, error) {
 	buf = append(buf, h.Secret...)
 	buf = append(buf, byte(len(h.TargetDaemon)))
 	buf = append(buf, h.TargetDaemon...)
+	if h.Role == "daemon" && h.SessionLifecycle {
+		buf = append(buf, SessionLifecycleV1...)
+	}
 	return buf, nil
 }
 
@@ -84,5 +93,6 @@ func DecodeHello(b []byte) (Hello, error) {
 	if h.TargetDaemon, err = read1(); err != nil {
 		return Hello{}, err
 	}
+	h.SessionLifecycle = h.Role == "daemon" && bytes.Equal(b[off:], []byte(SessionLifecycleV1))
 	return h, nil
 }

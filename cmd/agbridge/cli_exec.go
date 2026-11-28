@@ -5,12 +5,14 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"path"
+	"math"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
 	"github.com/pw0rld/agbridge/internal/cliclient"
+	"github.com/pw0rld/agbridge/internal/execproto"
 )
 
 // newExecCmd runs a command remotely on the daemon via ExecHandler.
@@ -35,18 +37,15 @@ func newExecCmd() *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			opts, err := loadOpts()
 			if err != nil {
-				printErrorJSON(cmd.ErrOrStderr(), "state_unreadable", err.Error(), false)
 				return err
 			}
 			remote, err := splitExecArgs(cmd, args)
 			if err != nil {
-				printErrorJSON(cmd.ErrOrStderr(), "bad_payload", err.Error(), false)
-				return err
+				return cliError("bad_payload", err.Error(), false)
 			}
 			envMap, err := parseEnvPairs(envArr)
 			if err != nil {
-				printErrorJSON(cmd.ErrOrStderr(), "bad_payload", err.Error(), false)
-				return err
+				return cliError("bad_payload", err.Error(), false)
 			}
 			return runExec(cmd, remote, cwd, envMap, execTimeout, opts)
 		},
@@ -94,28 +93,29 @@ func parseEnvPairs(pairs []string) (map[string]string, error) {
 	return out, nil
 }
 
+func execCallTimeout(cmd *cobra.Command, timeoutMs int) time.Duration {
+	// An explicit transport deadline applies to the whole call, including
+	// connection setup and any default working-directory lookup.
+	if cmd.Flags().Changed("timeout") || g.timeout != defaultCLITimeout {
+		return g.timeout
+	}
+	const connectionMargin = 10 * time.Second
+	execTimeout := (execproto.ExecRequest{TimeoutMs: timeoutMs}).Timeout()
+	if execTimeout > time.Duration(math.MaxInt64)-connectionMargin {
+		return time.Duration(math.MaxInt64)
+	}
+	return max(defaultCLITimeout, execTimeout+connectionMargin)
+}
+
 // runExec is the testable inner body. Tests inject opts.TLSConfig via
 // env.newCLIOpts().
 func runExec(cmd *cobra.Command, remote []string, cwd string, env map[string]string, timeoutMs int, opts cliclient.Options) error {
-	ctx, cancel := context.WithTimeout(cmd.Context(), g.timeout)
+	ctx, cancel := context.WithTimeout(cmd.Context(), execCallTimeout(cmd, timeoutMs))
 	defer cancel()
 
-	if cwd == "" {
-		wd, err := ensureWorkingDir(ctx, opts)
-		if err != nil {
-			printErrorJSON(cmd.ErrOrStderr(), "working_dir_unavailable", err.Error(), true)
-			return err
-		}
-		cwd = wd
-	} else if path.IsAbs(cwd) {
-		cwd = path.Clean(cwd)
-	} else {
-		resolved, err := resolveArg(ctx, opts, cwd)
-		if err != nil {
-			printErrorJSON(cmd.ErrOrStderr(), "working_dir_unavailable", err.Error(), true)
-			return err
-		}
-		cwd = resolved
+	cwd, err := resolveArg(ctx, opts, cwd)
+	if err != nil {
+		return err
 	}
 
 	res, err := cliclient.Invoke(ctx, opts, func(ctx context.Context, c *cliclient.Client) (any, error) {
@@ -132,21 +132,19 @@ func runExec(cmd *cobra.Command, remote []string, cwd string, env map[string]str
 		return c.Router().ExecHandler(ctx, argsJSON)
 	})
 	if err != nil {
-		printErrorJSON(cmd.ErrOrStderr(), "network_lost", err.Error(), true)
-		return err
+		return callError(err, false)
 	}
 	rmap, ok := res.(map[string]any)
 	if !ok {
-		printErrorJSON(cmd.ErrOrStderr(), "protocol_error", "unexpected handler shape", false)
-		return fmt.Errorf("unexpected handler shape: %T", res)
+		return cliError("protocol_error", fmt.Sprintf("unexpected handler shape: %T", res), false)
 	}
 	if isErr, _ := rmap["isError"].(bool); isErr {
-		code, message := toolErrorFields(rmap)
-		printErrorJSON(cmd.ErrOrStderr(), code, message, false)
-		return fmt.Errorf("%s: %s", code, message)
+		return toolResultError(rmap, false)
 	}
 
 	stdout, stderr, exitcode, durationMs := extractExecResult(rmap)
+	meta, _ := rmap["_meta"].(map[string]any)
+	truncated, _ := meta["truncated"].(bool)
 
 	if g.json {
 		printJSON(cmd.OutOrStdout(), map[string]any{
@@ -154,6 +152,7 @@ func runExec(cmd *cobra.Command, remote []string, cwd string, env map[string]str
 			"stderr":      stderr,
 			"exitcode":    exitcode,
 			"duration_ms": durationMs,
+			"truncated":   truncated,
 		})
 		return nil
 	}
@@ -165,6 +164,12 @@ func runExec(cmd *cobra.Command, remote []string, cwd string, env map[string]str
 	}
 	if stderr != "" {
 		_, _ = cmd.ErrOrStderr().Write([]byte(stderr))
+	}
+	if truncated {
+		if stderr != "" && !strings.HasSuffix(stderr, "\n") {
+			fmt.Fprintln(cmd.ErrOrStderr())
+		}
+		fmt.Fprintln(cmd.ErrOrStderr(), "agbridge: remote command output was truncated")
 	}
 	return nil
 }
