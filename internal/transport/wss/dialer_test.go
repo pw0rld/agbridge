@@ -56,3 +56,12 @@ func TestDialerEndToEnd(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestDialNilTLSConfigDoesNotPanic(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	// Canceled ctx returns immediately after the nil-tlsCfg guard without network IO.
+	if _, err := Dial(ctx, "wss://127.0.0.1:1/", transport.Credentials{}, nil); err == nil {
+		t.Fatal("expected dial error on canceled context")
+	}
+}

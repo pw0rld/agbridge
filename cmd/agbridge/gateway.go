@@ -2,25 +2,27 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
 	"crypto/tls"
-	"crypto/x509"
-	"encoding/hex"
-	"encoding/pem"
+	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"syscall"
+	"time"
 
 	"github.com/spf13/cobra"
 
 	"github.com/pw0rld/agbridge/internal/audit"
 	"github.com/pw0rld/agbridge/internal/config"
 	"github.com/pw0rld/agbridge/internal/gateway"
+	"github.com/pw0rld/agbridge/internal/pki"
 	"github.com/pw0rld/agbridge/internal/state"
 )
+
+const gatewayDrainTimeout = 5 * time.Second
 
 func newGatewayCmd() *cobra.Command {
 	var (
@@ -42,13 +44,12 @@ func newGatewayCmd() *cobra.Command {
 			}
 			tlsCfg := &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13}
 
-			// Compute the cert SHA-256 pin once so enroll responses can include
-			// it. Reads the PEM directly (cert.Leaf is nil unless we parse).
+			// Compute the cert SHA-256 pin once so enroll responses can include it.
 			certPEM, err := os.ReadFile(certPath)
 			if err != nil {
 				return fmt.Errorf("read cert: %w", err)
 			}
-			pin, err := computeCertPin(certPEM)
+			pin, err := pki.PinFromCertPEM(certPEM)
 			if err != nil {
 				return err
 			}
@@ -61,10 +62,11 @@ func newGatewayCmd() *cobra.Command {
 				return fmt.Errorf("open audit: %w", err)
 			}
 			defer aud.Close()
+
 			ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 			defer cancel()
 
-			// Wire enrollment endpoint on /v1/enroll (shared 443 TLS server).
+			// Wire enrollment endpoint on /v1/enroll and probe on /healthz.
 			tokensPath := gatewayTokensPath(cfgPath)
 			gwStatePath := gatewayStatePath(cfgPath)
 			tokenStore, err := gateway.NewTokenStore(tokensPath)
@@ -72,7 +74,11 @@ func newGatewayCmd() *cobra.Command {
 				return fmt.Errorf("token store: %w", err)
 			}
 			gwState := hydrateGatewayState(cfg, tokensPath)
-			if prior, err := state.LoadGateway(gwStatePath); err == nil {
+			prior, err := loadGatewayStateLocked(gwStatePath)
+			if err != nil {
+				return fmt.Errorf("load gateway state %s: %w", gwStatePath, err)
+			}
+			if prior != nil {
 				mergeGatewayState(gwState, prior, cfg)
 			}
 			publicURL := cfg.PublicURL
@@ -87,17 +93,16 @@ func newGatewayCmd() *cobra.Command {
 				CertPinSource: func() string { return pin },
 			}
 
-			mux := http.NewServeMux()
-			mux.HandleFunc("/v1/enroll", enrollSrv.HandleEnroll)
-
+			mux := newGatewayMux(enrollSrv)
 			inst, err := gateway.RunWithHandler(ctx, tlsCfg, cfg, aud, mux)
 			if err != nil {
 				return err
 			}
-			// Wire EnrollServer to the live CredRegistry so onboarded
-			// devices take effect immediately (no SIGHUP needed).
+			// Wire EnrollServer to live CredRegistry and SessionTable so onboarded
+			// or re-enrolled devices take effect and drop rotated sessions immediately.
 			enrollSrv.Live = inst.Creds
-			fmt.Fprintf(os.Stderr, "gateway listening on %s (enroll endpoint at /v1/enroll)\n", inst.Addr)
+			enrollSrv.Sessions = inst.Sessions
+			slog.Info("gateway listening", "addr", inst.Addr.String(), "enroll", "/v1/enroll", "healthz", "/healthz")
 
 			hupCh := make(chan os.Signal, 1)
 			signal.Notify(hupCh, syscall.SIGHUP)
@@ -108,29 +113,27 @@ func newGatewayCmd() *cobra.Command {
 					case <-ctx.Done():
 						return
 					case <-hupCh:
-						newCfg, err := config.LoadGateway(cfgPath)
-						if err != nil {
-							fmt.Fprintf(os.Stderr, "SIGHUP: reload failed: %v\n", err)
+						revoked, rerr := reloadGatewayOnSIGHUP(cfgPath, tokensPath, gwStatePath, inst, enrollSrv)
+						if rerr != nil {
+							slog.Error("SIGHUP reload failed", "err", rerr)
 							continue
 						}
-						// Re-merge gateway-state.json so enrolled devices
-						// don't disappear from CredRegistry across reload.
-						freshState := hydrateGatewayState(newCfg, tokensPath)
-						if prior, err := state.LoadGateway(gwStatePath); err == nil {
-							mergeGatewayState(freshState, prior, newCfg)
-						}
-						inst.Creds.Replace(newCfg)
-						revoked := inst.Sessions.Revoke(inst.Creds)
 						if len(revoked) > 0 {
-							fmt.Fprintf(os.Stderr, "SIGHUP: reloaded; revoked %d sessions: %v\n", len(revoked), revoked)
+							slog.Info("SIGHUP reloaded; revoked sessions", "count", len(revoked), "sessions", revoked)
 						} else {
-							fmt.Fprintln(os.Stderr, "SIGHUP: reloaded, no revocations")
+							slog.Info("SIGHUP reloaded; no revocations")
 						}
 					}
 				}
 			}()
 
 			<-ctx.Done()
+			_ = inst.Close()
+			drainCtx, drainCancel := context.WithTimeout(context.Background(), gatewayDrainTimeout)
+			if err := inst.Wait(drainCtx); err != nil {
+				slog.Warn("gateway shutdown drain timed out", "err", err)
+			}
+			drainCancel()
 			return nil
 		},
 	}
@@ -143,6 +146,70 @@ func newGatewayCmd() *cobra.Command {
 	return cmd
 }
 
+func newGatewayMux(enrollSrv *gateway.EnrollServer) *http.ServeMux {
+	mux := http.NewServeMux()
+	if enrollSrv != nil {
+		mux.HandleFunc("/v1/enroll", enrollSrv.HandleEnroll)
+	}
+	mux.HandleFunc("/healthz", handleGatewayHealthz)
+	return mux
+}
+
+func handleGatewayHealthz(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "GET only", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodGet {
+		_, _ = w.Write([]byte(`{"ok":true}` + "\n"))
+	}
+}
+
+func loadGatewayStateLocked(gwStatePath string) (*state.GatewayState, error) {
+	var prior *state.GatewayState
+	err := state.WithFileLock(gwStatePath, func() error {
+		p, lerr := state.LoadGateway(gwStatePath)
+		if lerr != nil {
+			if errors.Is(lerr, os.ErrNotExist) {
+				return nil
+			}
+			return lerr
+		}
+		prior = p
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return prior, nil
+}
+
+func reloadGatewayOnSIGHUP(
+	cfgPath, tokensPath, gwStatePath string,
+	inst *gateway.Instance,
+	enrollSrv *gateway.EnrollServer,
+) ([]string, error) {
+	newCfg, err := config.LoadGateway(cfgPath)
+	if err != nil {
+		return nil, err
+	}
+	prior, err := loadGatewayStateLocked(gwStatePath)
+	if err != nil {
+		return nil, fmt.Errorf("load gateway state %s: %w", gwStatePath, err)
+	}
+	freshState := hydrateGatewayState(newCfg, tokensPath)
+	if prior != nil {
+		mergeGatewayState(freshState, prior, newCfg)
+	}
+	if enrollSrv != nil {
+		enrollSrv.SyncState(freshState)
+	}
+	inst.Creds.Replace(newCfg)
+	return inst.Sessions.Revoke(inst.Creds), nil
+}
+
 // gatewayTokensPath returns the tokens.json path co-located with gateway.yaml.
 func gatewayTokensPath(cfgPath string) string {
 	return filepath.Join(filepath.Dir(cfgPath), "tokens.json")
@@ -151,20 +218,6 @@ func gatewayTokensPath(cfgPath string) string {
 // gatewayStatePath returns the gateway-state.json path co-located with gateway.yaml.
 func gatewayStatePath(cfgPath string) string {
 	return filepath.Join(filepath.Dir(cfgPath), "gateway-state.json")
-}
-
-// computeCertPin returns sha256:<hex> over the first cert in the PEM bundle.
-func computeCertPin(pemBytes []byte) (string, error) {
-	block, _ := pem.Decode(pemBytes)
-	if block == nil {
-		return "", fmt.Errorf("cert: PEM decode failed")
-	}
-	c, err := x509.ParseCertificate(block.Bytes)
-	if err != nil {
-		return "", fmt.Errorf("cert: parse: %w", err)
-	}
-	sum := sha256.Sum256(c.Raw)
-	return "sha256:" + hex.EncodeToString(sum[:]), nil
 }
 
 // hydrateGatewayState builds an initial state.GatewayState from the

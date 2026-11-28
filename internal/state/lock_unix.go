@@ -8,7 +8,7 @@ import (
 	"syscall"
 )
 
-func lockBridgeFile(f *os.File) error {
+func lockFile(f *os.File) error {
 	for {
 		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
 		if !errors.Is(err, syscall.EINTR) {

@@ -36,6 +36,12 @@ daemons:
 	if len(cfg.Daemons) != 1 || cfg.Daemons[0].Name != "lab01" {
 		t.Errorf("daemons: %+v", cfg.Daemons)
 	}
+	if cfg.AuditMaxBytes != DefaultAuditMaxBytes {
+		t.Errorf("default AuditMaxBytes = %d, want %d", cfg.AuditMaxBytes, DefaultAuditMaxBytes)
+	}
+	if cfg.AuditMaxBackups != DefaultAuditMaxBackups {
+		t.Errorf("default AuditMaxBackups = %d, want %d", cfg.AuditMaxBackups, DefaultAuditMaxBackups)
+	}
 }
 
 func TestLoadBridge(t *testing.T) {

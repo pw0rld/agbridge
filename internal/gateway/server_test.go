@@ -15,12 +15,18 @@ import (
 	"github.com/pw0rld/agbridge/internal/audit"
 	"github.com/pw0rld/agbridge/internal/auth"
 	"github.com/pw0rld/agbridge/internal/config"
+	"github.com/pw0rld/agbridge/internal/errcode"
 	"github.com/pw0rld/agbridge/internal/handshake"
 	"github.com/pw0rld/agbridge/internal/proto"
 	"github.com/pw0rld/agbridge/internal/transport"
 	"github.com/pw0rld/agbridge/internal/transport/testcerts"
 	"github.com/pw0rld/agbridge/internal/transport/wss"
 )
+
+func errCodeOf(f proto.Frame) string {
+	code, _ := errcode.DecodeFramePayload(f.Payload)
+	return code
+}
 
 func newTestConfig(t *testing.T) *config.GatewayConfig {
 	t.Helper()
@@ -78,7 +84,7 @@ func TestHandshakeBridgeRejectsOfflineDaemonBeforeAck(t *testing.T) {
 	if err != nil {
 		t.Fatalf("recv: %v", err)
 	}
-	if ack.Type != proto.FrameTypeError || string(ack.Payload) != "daemon_offline" {
+	if ack.Type != proto.FrameTypeError || errCodeOf(ack) != "daemon_offline" {
 		t.Errorf("got %+v, want daemon_offline", ack)
 	}
 }
@@ -184,7 +190,7 @@ func TestBridgeLeaseRetainedUntilDaemonAcknowledgesEnd(t *testing.T) {
 
 	for _, hello := range []handshake.Hello{first, second} {
 		_, busy := dialPeer(t, ctx, u, tlsCfg, hello)
-		if busy.Type != proto.FrameTypeError || string(busy.Payload) != "daemon_busy" {
+		if busy.Type != proto.FrameTypeError || errCodeOf(busy) != "daemon_busy" {
 			t.Fatalf("parallel session for %s: %+v", hello.Name, busy)
 		}
 	}
@@ -199,7 +205,7 @@ func TestBridgeLeaseRetainedUntilDaemonAcknowledgesEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, busy := dialPeer(t, ctx, u, tlsCfg, second)
-	if busy.Type != proto.FrameTypeError || string(busy.Payload) != "daemon_busy" {
+	if busy.Type != proto.FrameTypeError || errCodeOf(busy) != "daemon_busy" {
 		t.Fatalf("session must remain busy until matching ack: %+v", busy)
 	}
 	if err := daemon.Send(ctx, proto.Frame{Type: proto.FrameTypeSessionEndAck, ReqID: start.ReqID}); err != nil {
@@ -210,7 +216,7 @@ func TestBridgeLeaseRetainedUntilDaemonAcknowledgesEnd(t *testing.T) {
 		if ack.Type == proto.FrameTypeHelloAck {
 			break
 		}
-		if ack.Type != proto.FrameTypeError || string(ack.Payload) != "daemon_busy" {
+		if ack.Type != proto.FrameTypeError || errCodeOf(ack) != "daemon_busy" {
 			t.Fatalf("unexpected bridge ack: %+v", ack)
 		}
 		time.Sleep(time.Millisecond)
@@ -243,7 +249,7 @@ func TestLegacyDaemonConnectionClosesAfterBridge(t *testing.T) {
 		t.Fatalf("legacy daemon should disconnect without lifecycle frames: %+v, %v", f, err)
 	}
 	_, ack = dialPeer(t, ctx, u, tlsCfg, bridgeHello)
-	if ack.Type != proto.FrameTypeError || string(ack.Payload) != "daemon_offline" {
+	if ack.Type != proto.FrameTypeError || errCodeOf(ack) != "daemon_offline" {
 		t.Fatalf("expected fresh daemon connection before next bridge: %+v", ack)
 	}
 }
@@ -266,7 +272,7 @@ func TestDaemonDisconnectSignalsBridge(t *testing.T) {
 		t.Fatal(err)
 	}
 	terminal := recvFrame(t, ctx, bridge)
-	if terminal.Type != proto.FrameTypeError || string(terminal.Payload) != "daemon_recv_failed" {
+	if terminal.Type != proto.FrameTypeError || errCodeOf(terminal) != "daemon_recv_failed" {
 		t.Fatalf("expected daemon disconnect error, got %+v", terminal)
 	}
 }
@@ -541,4 +547,186 @@ func TestBridgePingRoutesToDaemon(t *testing.T) {
 		t.Errorf("inner: %+v", inner)
 	}
 	wg.Wait()
+}
+
+func TestHealthyDaemonRejectsDuplicate(t *testing.T) {
+	ctx, u, tlsCfg := leaseTestGateway(t)
+	d1, ack := dialPeer(t, ctx, u, tlsCfg, handshake.Hello{
+		Role: "daemon", Name: "lab01", Secret: "daemon-tok-1", SessionLifecycle: true,
+	})
+	if ack.Type != proto.FrameTypeHelloAck {
+		t.Fatalf("d1 ack: %+v", ack)
+	}
+	// Keep d1's WebSocket reader active so it auto-replies Pong to gateway probe.
+	d1Ctx, d1Cancel := context.WithCancel(ctx)
+	defer d1Cancel()
+	go func() {
+		for {
+			if _, err := d1.Recv(d1Ctx); err != nil {
+				return
+			}
+		}
+	}()
+
+	_, dup := dialPeer(t, ctx, u, tlsCfg, handshake.Hello{
+		Role: "daemon", Name: "lab01", Secret: "daemon-tok-1", SessionLifecycle: true,
+	})
+	if dup.Type != proto.FrameTypeError || errCodeOf(dup) != "duplicate_daemon" {
+		t.Fatalf("expected duplicate_daemon when existing daemon is healthy, got %+v (%s)", dup, string(dup.Payload))
+	}
+}
+
+func TestZombieDaemonSupersededOnReconnectFailsInFlightBridgeFast(t *testing.T) {
+	oldProbe := daemonProbeTimeout
+	daemonProbeTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { daemonProbeTimeout = oldProbe })
+
+	ctx, u, tlsCfg := leaseTestGateway(t)
+	zombieDaemon, ack := dialPeer(t, ctx, u, tlsCfg, handshake.Hello{
+		Role: "daemon", Name: "lab01", Secret: "daemon-tok-1", SessionLifecycle: true,
+	})
+	if ack.Type != proto.FrameTypeHelloAck {
+		t.Fatalf("zombie daemon ack: %+v", ack)
+	}
+
+	// Connect bridge1 to zombieDaemon, consume SessionStart, then stop reading
+	// on zombieDaemon altogether to simulate a silent network drop / NAT blackhole.
+	bridge1, bAck := dialPeer(t, ctx, u, tlsCfg, handshake.Hello{
+		Role: "bridge", Name: "claude-laptop", Secret: "api-key-1", TargetDaemon: "lab01",
+	})
+	if bAck.Type != proto.FrameTypeHelloAck {
+		t.Fatalf("bridge1 ack: %+v", bAck)
+	}
+	if start := recvFrame(t, ctx, zombieDaemon); start.Type != proto.FrameTypeSessionStart {
+		t.Fatalf("expected SessionStart, got %+v", start)
+	}
+
+	// Legitimate daemon reconnects on a new socket; gateway probes zombieDaemon,
+	// times out in ~100ms, supersedes it, and wakes up bridge1 immediately!
+	t0 := time.Now()
+	freshDaemon, fAck := dialPeer(t, ctx, u, tlsCfg, handshake.Hello{
+		Role: "daemon", Name: "lab01", Secret: "daemon-tok-1", SessionLifecycle: true,
+	})
+	if fAck.Type != proto.FrameTypeHelloAck {
+		t.Fatalf("expected zombie daemon to be superseded, got %+v (%s)", fAck, string(fAck.Payload))
+	}
+	if elapsed := time.Since(t0); elapsed > 2*time.Second {
+		t.Fatalf("superseding took %v, expected <= 1s", elapsed)
+	}
+
+	// Stuck bridge1 must fail fast with daemon_recv_failed instead of waiting for --timeout.
+	term := recvFrame(t, ctx, bridge1)
+	if term.Type != proto.FrameTypeError || errCodeOf(term) != "daemon_recv_failed" {
+		t.Fatalf("expected bridge1 to receive daemon_recv_failed, got %+v", term)
+	}
+
+	// Fresh daemon must immediately serve a new bridge session cleanly.
+	go func() {
+		f, err := freshDaemon.Recv(ctx)
+		if err == nil && f.Type == proto.FrameTypeSessionStart {
+			// ready
+		}
+	}()
+	_, b2Ack := dialPeer(t, ctx, u, tlsCfg, handshake.Hello{
+		Role: "bridge", Name: "other", Secret: "api-key-2", TargetDaemon: "lab01",
+	})
+	if b2Ack.Type != proto.FrameTypeHelloAck {
+		t.Fatalf("bridge2 after supersede failed: %+v (%s)", b2Ack, string(b2Ack.Payload))
+	}
+}
+
+func TestBridgeStatusOnlyProbeBypassesBusyLeaseAndOffline(t *testing.T) {
+	ctx, u, tlsCfg := leaseTestGateway(t)
+
+	// 1. Daemon offline -> StatusOnly still returns HelloAck with Online=false (no route_failed).
+	_, offAck := dialPeer(t, ctx, u, tlsCfg, handshake.Hello{
+		Role: "bridge", Name: "claude-laptop", Secret: "api-key-1", TargetDaemon: "lab01", StatusOnly: true,
+	})
+	if offAck.Type != proto.FrameTypeHelloAck {
+		t.Fatalf("offline StatusOnly ack: %+v", offAck)
+	}
+	var info handshake.StatusInfo
+	if err := json.Unmarshal(offAck.Payload, &info); err != nil {
+		t.Fatal(err)
+	}
+	if info.Online || info.Busy {
+		t.Fatalf("expected offline StatusInfo, got %+v", info)
+	}
+
+	// 2. Daemon online and idle -> Online=true, Busy=false.
+	daemon, _ := dialPeer(t, ctx, u, tlsCfg, handshake.Hello{
+		Role: "daemon", Name: "lab01", Secret: "daemon-tok-1", SessionLifecycle: true,
+	})
+	_, idleAck := dialPeer(t, ctx, u, tlsCfg, handshake.Hello{
+		Role: "bridge", Name: "claude-laptop", Secret: "api-key-1", TargetDaemon: "lab01", StatusOnly: true,
+	})
+	if err := json.Unmarshal(idleAck.Payload, &info); err != nil {
+		t.Fatal(err)
+	}
+	if !info.Online || info.Busy {
+		t.Fatalf("expected online+idle StatusInfo, got %+v", info)
+	}
+
+	// 3. Another bridge holds the exclusive lease -> StatusOnly STILL succeeds with Busy=true (no daemon_busy error!).
+	activeBridge, bAck := dialPeer(t, ctx, u, tlsCfg, handshake.Hello{
+		Role: "bridge", Name: "claude-laptop", Secret: "api-key-1", TargetDaemon: "lab01",
+	})
+	if bAck.Type != proto.FrameTypeHelloAck {
+		t.Fatalf("active bridge ack: %+v", bAck)
+	}
+	defer activeBridge.Close()
+	_ = recvFrame(t, ctx, daemon) // SessionStart
+
+	_, busyAck := dialPeer(t, ctx, u, tlsCfg, handshake.Hello{
+		Role: "bridge", Name: "other", Secret: "api-key-2", TargetDaemon: "lab01", StatusOnly: true,
+	})
+	if busyAck.Type != proto.FrameTypeHelloAck {
+		t.Fatalf("expected HelloAck for StatusOnly while busy, got %+v (%s)", busyAck, string(busyAck.Payload))
+	}
+	if err := json.Unmarshal(busyAck.Payload, &info); err != nil {
+		t.Fatal(err)
+	}
+	if !info.Online || !info.Busy {
+		t.Fatalf("expected online+busy StatusInfo, got %+v", info)
+	}
+}
+
+func TestInstanceWaitDrainsConnCloseBeforeAuditClose(t *testing.T) {
+	srvCfg, cliCfg := testcerts.MustGenerate(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	auditPath := filepath.Join(t.TempDir(), "a.jsonl")
+	aud, err := audit.Open(auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := newTestConfig(t)
+	inst, err := Run(ctx, srvCfg, cfg, aud)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := (&url.URL{Scheme: "wss", Host: inst.Addr.String(), Path: "/"}).String()
+	daemonConn, err := wss.Dial(ctx, u, transport.Credentials{}, cliCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer daemonConn.Close()
+	sendHello(t, ctx, daemonConn, handshake.Hello{Role: "daemon", Name: "lab01", Secret: "daemon-tok-1"})
+	if ack, err := daemonConn.Recv(ctx); err != nil || ack.Type != proto.FrameTypeHelloAck {
+		t.Fatalf("daemon ack: %v %+v", err, ack)
+	}
+
+	// Shut down gateway: cancel ctx, Close listener, Wait for active conns, THEN close audit.
+	cancel()
+	_ = inst.Close()
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer waitCancel()
+	if err := inst.Wait(waitCtx); err != nil {
+		t.Fatalf("inst.Wait: %v", err)
+	}
+	if err := aud.Close(); err != nil {
+		t.Fatalf("aud.Close: %v", err)
+	}
+	if !auditContains(t, auditPath, "conn_close", "lab01") {
+		t.Fatal("expected conn_close audit record to be flushed before Wait returned")
+	}
 }

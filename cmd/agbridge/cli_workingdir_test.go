@@ -31,7 +31,7 @@ func TestResolveRemotePath(t *testing.T) {
 func TestWorkingDirTargetIsolationAndLegacyMigration(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.json")
 	st := &state.BridgeState{
-		Version: state.CurrentVersion, DefaultTarget: "lab", WorkingDir: "/lab/legacy",
+		Version: state.CurrentVersion, AgentName: "alice", DefaultTarget: "lab", WorkingDir: "/lab/legacy",
 		KnownDaemons: map[string]state.DaemonRef{"lab": {}, "other": {}},
 	}
 	if err := state.SaveBridge(path, st); err != nil {

@@ -42,7 +42,10 @@ type Conn struct {
 	writeSlot chan struct{}
 	lastPong  atomic.Int64 // unix nanos; 0 = none yet
 	lastIO    atomic.Int64 // latest payload progress or received control frame
+	pongMu    sync.Mutex
+	pongCh    chan struct{}
 	kaStop    chan struct{}
+	closedCh  chan struct{}
 	closeOnce sync.Once
 	closeErr  error
 }
@@ -57,8 +60,29 @@ func NewConn(ws *websocket.Conn, id transport.Identity) *Conn {
 // NewConnWithKeepalive is the same as NewConn but lets callers override the
 // ping cadence — or disable it for unit tests.
 func NewConnWithKeepalive(ws *websocket.Conn, id transport.Identity, opts KeepaliveOpts) *Conn {
-	c := &Conn{ws: ws, identity: id, writeSlot: make(chan struct{}, 1)}
+	c := &Conn{
+		ws:        ws,
+		identity:  id,
+		writeSlot: make(chan struct{}, 1),
+		pongCh:    make(chan struct{}),
+		closedCh:  make(chan struct{}),
+	}
 	ws.SetReadLimit(proto.MaxFrameBytes)
+	ws.SetPongHandler(func(string) error {
+		now := time.Now().UnixNano()
+		c.lastPong.Store(now)
+		c.lastIO.Store(now)
+		c.pongMu.Lock()
+		close(c.pongCh)
+		c.pongCh = make(chan struct{})
+		c.pongMu.Unlock()
+		return nil
+	})
+	replyToPing := ws.PingHandler()
+	ws.SetPingHandler(func(data string) error {
+		c.lastIO.Store(time.Now().UnixNano())
+		return replyToPing(data)
+	})
 	if opts.Disable {
 		return c
 	}
@@ -71,17 +95,6 @@ func NewConnWithKeepalive(ws *websocket.Conn, id transport.Identity, opts Keepal
 		pt = defaultPongTimeout
 	}
 	c.kaStop = make(chan struct{})
-	ws.SetPongHandler(func(string) error {
-		now := time.Now().UnixNano()
-		c.lastPong.Store(now)
-		c.lastIO.Store(now)
-		return nil
-	})
-	replyToPing := ws.PingHandler()
-	ws.SetPingHandler(func(data string) error {
-		c.lastIO.Store(time.Now().UnixNano())
-		return replyToPing(data)
-	})
 	go c.keepaliveLoop(pi, pt)
 	return c
 }
@@ -131,6 +144,66 @@ func (c *Conn) ping(start time.Time, interval, timeout time.Duration) error {
 		return nil
 	}
 	return err
+}
+
+// Ping sends an immediate WebSocket Ping control frame and waits for a Pong
+// (or fresh inbound activity on the socket) within ctx. Used by the gateway
+// to distinguish a healthy live daemon from a blackholed/zombie socket.
+func (c *Conn) Ping(ctx context.Context) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	select {
+	case <-c.closedCh:
+		return net.ErrClosed
+	default:
+	}
+
+	c.pongMu.Lock()
+	waitCh := c.pongCh
+	c.pongMu.Unlock()
+	beforeIO := time.Now().UnixNano()
+
+	select {
+	case c.writeSlot <- struct{}{}:
+	case <-c.closedCh:
+		return net.ErrClosed
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	deadline := time.Now().Add(time.Second)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
+	err := c.ws.WriteControl(websocket.PingMessage, []byte("probe"), deadline)
+	<-c.writeSlot
+	if err != nil {
+		return err
+	}
+
+	select {
+	case <-waitCh:
+		return nil
+	case <-c.closedCh:
+		return net.ErrClosed
+	case <-ctx.Done():
+		if c.lastIO.Load() >= beforeIO {
+			return nil
+		}
+		return ctx.Err()
+	}
+}
+
+// LastPongAgeMs returns the age in milliseconds of the most recent Pong (or
+// most recent socket I/O if no Pong has arrived yet), or -1 if none recorded.
+func (c *Conn) LastPongAgeMs() int64 {
+	if v := c.lastPong.Load(); v != 0 {
+		return max(0, time.Since(time.Unix(0, v)).Milliseconds())
+	}
+	if v := c.lastIO.Load(); v != 0 {
+		return max(0, time.Since(time.Unix(0, v)).Milliseconds())
+	}
+	return -1
 }
 
 func (c *Conn) lastPongTime() time.Time {
@@ -237,6 +310,7 @@ func (r activityReader) Read(p []byte) (int, error) {
 
 func (c *Conn) Close() error {
 	c.closeOnce.Do(func() {
+		close(c.closedCh)
 		if c.kaStop != nil {
 			close(c.kaStop)
 		}

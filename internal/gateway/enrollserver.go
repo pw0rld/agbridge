@@ -5,14 +5,18 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"sync"
 
 	"github.com/pw0rld/agbridge/internal/auth"
 	"github.com/pw0rld/agbridge/internal/config"
+	"github.com/pw0rld/agbridge/internal/e2e"
 	"github.com/pw0rld/agbridge/internal/state"
 )
+
+const maxEnrollBodyBytes = 64 << 10 // 64 KiB
 
 // EnrollRequest is the device-side payload posted to /v1/enroll.
 type EnrollRequest struct {
@@ -66,8 +70,35 @@ type EnrollServer struct {
 	// take effect without requiring SIGHUP.
 	Live *CredRegistry
 
+	// Sessions, if non-nil alongside Live, revokes active sessions whose
+	// credential hash was rotated by a re-enrollment.
+	Sessions *SessionTable
+
 	mu sync.Mutex
 }
+
+// SyncState replaces the in-memory GatewayState snapshot (e.g. after SIGHUP
+// reload) so revoked principals cannot be resurrected by later enrollments.
+func (s *EnrollServer) SyncState(fresh *state.GatewayState) {
+	if fresh == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cp := cloneGatewayState(fresh)
+	if s.State != nil {
+		*s.State = *cp
+	} else {
+		s.State = cp
+	}
+}
+
+type enrollHTTPError struct {
+	status int
+	msg    string
+}
+
+func (e enrollHTTPError) Error() string { return e.msg }
 
 // HandleEnroll is the http.HandlerFunc registered at POST /v1/enroll.
 func (s *EnrollServer) HandleEnroll(w http.ResponseWriter, r *http.Request) {
@@ -75,18 +106,19 @@ func (s *EnrollServer) HandleEnroll(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "POST only", http.StatusMethodNotAllowed)
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxEnrollBodyBytes)
 	var req EnrollRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
 		http.Error(w, "bad JSON: "+err.Error(), http.StatusBadRequest)
 		return
 	}
 	if req.Token == "" || req.DevicePubkeyB64 == "" {
 		http.Error(w, "token and device_pubkey_b64 required", http.StatusBadRequest)
-		return
-	}
-	tok, err := s.Tokens.Consume(req.Token)
-	if err != nil {
-		http.Error(w, "invalid token", http.StatusUnauthorized)
 		return
 	}
 
@@ -97,126 +129,292 @@ func (s *EnrollServer) HandleEnroll(w http.ResponseWriter, r *http.Request) {
 	}
 	apiHash := "sha256:" + auth.SHA256Hex([]byte(apiKey))
 	devID := "d_" + randHex(16)
-
-	// Default e2e_mode:
-	//   bridge → required  (bridge has a specific target daemon pinned;
-	//                       gateway returns daemon pub, so handshake works)
-	//   daemon → optional  (no bridge pubkey known yet at first enroll;
-	//                       operator opts into "required" via Policy.Strict)
-	defaultE2E := "required"
-	if tok.Role == "daemon" && (tok.Policy == nil || !tok.Policy.Strict) {
-		defaultE2E = "optional"
-	}
-	resp := EnrollResponse{
-		DeviceID:   devID,
-		Name:       tok.Name,
-		APIKey:     apiKey,
-		APIKeyHash: apiHash,
-		GatewayURL: s.GatewayURL,
-		CertPin:    s.CertPinSource(),
-		E2EMode:    defaultE2E,
+	var pin string
+	if s.CertPinSource != nil {
+		pin = s.CertPinSource()
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	switch tok.Role {
-	case "daemon":
-		entry := state.DaemonEntry{
-			Name:      tok.Name,
-			DeviceID:  devID,
-			TokenHash: apiHash,
-			NoisePub:  req.DevicePubkeyB64,
-		}
-		replaced := false
-		for i, d := range s.State.Daemons {
-			if d.Name == tok.Name {
-				s.State.Daemons[i] = entry
-				replaced = true
-				break
+	var (
+		resp           EnrollResponse
+		replaced       bool
+		enrolledRole   string
+		enrolledName   string
+		bridgeTargets  []string
+	)
+
+	_, err = s.Tokens.ConsumeWithCheck(req.Token, func(tok *Token) error {
+		if _, err := e2e.PubFromBase64(req.DevicePubkeyB64); err != nil {
+			return enrollHTTPError{
+				status: http.StatusBadRequest,
+				msg:    "invalid device_pubkey_b64: " + err.Error(),
 			}
-		}
-		if !replaced {
-			s.State.Daemons = append(s.State.Daemons, entry)
-		}
-		if tok.Policy != nil {
-			resp.ExecEnabled = tok.Policy.ExecEnabled
-			resp.EnvAllowlist = append([]string(nil), tok.Policy.EnvAllowlist...)
-			if len(resp.EnvAllowlist) == 0 {
-				resp.EnvAllowlist = []string{"PATH", "HOME", "LANG"}
-			}
-			resp.ForbiddenPorts = append([]int(nil), tok.Policy.ForbiddenPorts...)
-			resp.AllowedBridgePubkeys = append([]string(nil), tok.Policy.AllowedBridgePubkeys...)
-			resp.DefaultWorkingDir = tok.Policy.DefaultWorkingDir
 		}
 
-	case "bridge":
-		// Resolve every authorized target's Noise pubkey. Any target that
-		// isn't enrolled yet is a 409 — the bridge can't pin a key it
-		// can't learn.
-		for _, name := range tok.Targets {
-			var daemonPub string
-			for _, d := range s.State.Daemons {
-				if d.Name == name {
-					daemonPub = d.NoisePub
-					break
+		defaultE2E := "required"
+		var targets []string
+		switch tok.Role {
+		case "daemon":
+			if tok.Policy != nil {
+				for i, pub := range tok.Policy.AllowedBridgePubkeys {
+					if _, err := e2e.PubFromBase64(pub); err != nil {
+						return enrollHTTPError{
+							status: http.StatusBadRequest,
+							msg:    fmt.Sprintf("invalid allowed_bridge_pubkeys[%d]: %v", i, err),
+						}
+					}
+				}
+				if tok.Policy.Strict && len(tok.Policy.AllowedBridgePubkeys) == 0 {
+					return enrollHTTPError{
+						status: http.StatusBadRequest,
+						msg:    "strict daemon policy requires non-empty allowed_bridge_pubkeys",
+					}
 				}
 			}
-			if daemonPub == "" {
-				http.Error(w, fmt.Sprintf("target daemon %q not yet enrolled", name), http.StatusConflict)
-				return
+			if tok.Policy == nil || (!tok.Policy.Strict && len(tok.Policy.AllowedBridgePubkeys) == 0) {
+				defaultE2E = "optional"
 			}
-			resp.Targets = append(resp.Targets, EnrollTarget{Name: name, DaemonPubkey: daemonPub})
-		}
-		entry := state.AgentEntry{
-			Name:           tok.Name,
-			DeviceID:       devID,
-			APIKeyHash:     apiHash,
-			AllowedDaemons: append([]string(nil), tok.Targets...),
-		}
-		replaced := false
-		for i, a := range s.State.Agents {
-			if a.Name == tok.Name {
-				s.State.Agents[i] = entry
-				replaced = true
-				break
+		case "bridge":
+			targets = append([]string(nil), tok.Targets...)
+			if len(targets) == 0 && tok.Target != "" {
+				targets = []string{tok.Target}
 			}
+			if len(targets) == 0 {
+				return enrollHTTPError{
+					status: http.StatusBadRequest,
+					msg:    "bridge token has no authorized target daemons",
+				}
+			}
+		default:
+			return enrollHTTPError{status: http.StatusInternalServerError, msg: "unknown role"}
 		}
-		if !replaced {
-			s.State.Agents = append(s.State.Agents, entry)
-		}
-		resp.TargetDaemon = resp.Targets[0].Name
-		resp.DaemonPubkey = resp.Targets[0].DaemonPubkey
 
-	default:
-		http.Error(w, "unknown role", http.StatusInternalServerError)
+		applyEnroll := func(prior *state.GatewayState) (*state.GatewayState, error) {
+			working := s.baseStateFromDisk(prior)
+			candidateResp := EnrollResponse{
+				DeviceID:   devID,
+				Name:       tok.Name,
+				APIKey:     apiKey,
+				APIKeyHash: apiHash,
+				GatewayURL: s.GatewayURL,
+				CertPin:    pin,
+				E2EMode:    defaultE2E,
+			}
+			wasReplaced := false
+
+			switch tok.Role {
+			case "daemon":
+				entry := state.DaemonEntry{
+					Name:      tok.Name,
+					DeviceID:  devID,
+					TokenHash: apiHash,
+					NoisePub:  req.DevicePubkeyB64,
+				}
+				for i, d := range working.Daemons {
+					if d.Name == tok.Name {
+						working.Daemons[i] = entry
+						wasReplaced = true
+						break
+					}
+				}
+				if !wasReplaced {
+					working.Daemons = append(working.Daemons, entry)
+				}
+				if tok.Policy != nil {
+					candidateResp.ExecEnabled = tok.Policy.ExecEnabled
+					candidateResp.EnvAllowlist = append([]string(nil), tok.Policy.EnvAllowlist...)
+					if len(candidateResp.EnvAllowlist) == 0 {
+						candidateResp.EnvAllowlist = []string{"PATH", "HOME", "LANG"}
+					}
+					candidateResp.ForbiddenPorts = append([]int(nil), tok.Policy.ForbiddenPorts...)
+					candidateResp.AllowedBridgePubkeys = append([]string(nil), tok.Policy.AllowedBridgePubkeys...)
+					candidateResp.DefaultWorkingDir = tok.Policy.DefaultWorkingDir
+				}
+
+			case "bridge":
+				for _, name := range targets {
+					var daemonPub string
+					for _, d := range working.Daemons {
+						if d.Name == name {
+							daemonPub = d.NoisePub
+							break
+						}
+					}
+					if daemonPub == "" {
+						return nil, enrollHTTPError{
+							status: http.StatusConflict,
+							msg:    fmt.Sprintf("target daemon %q not yet enrolled", name),
+						}
+					}
+					candidateResp.Targets = append(candidateResp.Targets, EnrollTarget{
+						Name:         name,
+						DaemonPubkey: daemonPub,
+					})
+				}
+				if len(candidateResp.Targets) == 0 {
+					return nil, enrollHTTPError{
+						status: http.StatusBadRequest,
+						msg:    "bridge token resolved zero target daemons",
+					}
+				}
+				entry := state.AgentEntry{
+					Name:           tok.Name,
+					DeviceID:       devID,
+					APIKeyHash:     apiHash,
+					AllowedDaemons: append([]string(nil), targets...),
+				}
+				for i, a := range working.Agents {
+					if a.Name == tok.Name {
+						working.Agents[i] = entry
+						wasReplaced = true
+						break
+					}
+				}
+				if !wasReplaced {
+					working.Agents = append(working.Agents, entry)
+				}
+				candidateResp.TargetDaemon = candidateResp.Targets[0].Name
+				candidateResp.DaemonPubkey = candidateResp.Targets[0].DaemonPubkey
+			}
+
+			resp = candidateResp
+			replaced = wasReplaced
+			enrolledRole = tok.Role
+			enrolledName = tok.Name
+			bridgeTargets = targets
+			return working, nil
+		}
+
+		var updated *state.GatewayState
+		if s.StatePath != "" {
+			uerr := state.UpdateGateway(s.StatePath, func(prior *state.GatewayState) (*state.GatewayState, error) {
+				next, aerr := applyEnroll(prior)
+				if aerr != nil {
+					return nil, aerr
+				}
+				updated = next
+				return next, nil
+			})
+			if uerr != nil {
+				var httpErr enrollHTTPError
+				if errors.As(uerr, &httpErr) {
+					return httpErr
+				}
+				return enrollHTTPError{
+					status: http.StatusInternalServerError,
+					msg:    "save state: " + uerr.Error(),
+				}
+			}
+		} else {
+			var aerr error
+			updated, aerr = applyEnroll(nil)
+			if aerr != nil {
+				return aerr
+			}
+		}
+
+		if s.State != nil {
+			*s.State = *updated
+		} else {
+			s.State = updated
+		}
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, ErrInvalidToken) {
+			http.Error(w, "invalid token", http.StatusUnauthorized)
+			return
+		}
+		var httpErr enrollHTTPError
+		if errors.As(err, &httpErr) {
+			http.Error(w, httpErr.msg, httpErr.status)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 
-	if s.StatePath != "" {
-		if err := state.SaveGateway(s.StatePath, s.State); err != nil {
-			http.Error(w, "save state: "+err.Error(), http.StatusInternalServerError)
-			return
-		}
-	}
-
 	// Push the new credential into the live CredRegistry so subsequent
-	// WSS Hello frames find it without a SIGHUP cycle.
+	// WSS Hello frames find it without a SIGHUP cycle, and immediately
+	// revoke any live connections using the superseded credential hash.
 	if s.Live != nil {
-		switch tok.Role {
+		switch enrolledRole {
 		case "daemon":
-			s.Live.AddDaemon(config.DaemonEntry{Name: tok.Name, TokenHash: apiHash})
+			s.Live.AddDaemon(config.DaemonEntry{Name: enrolledName, TokenHash: apiHash})
 		case "bridge":
 			s.Live.AddAgent(config.AgentEntry{
-				Name:           tok.Name,
+				Name:           enrolledName,
 				APIKeyHash:     apiHash,
-				AllowedDaemons: append([]string(nil), tok.Targets...),
+				AllowedDaemons: append([]string(nil), bridgeTargets...),
 			})
+		}
+		if replaced && s.Sessions != nil {
+			s.Sessions.Revoke(s.Live)
 		}
 	}
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(resp)
+}
+
+// baseStateFromDisk returns a mutable GatewayState derived from prior when
+// gateway-state.json exists on disk (preserving any static YAML entries with
+// empty DeviceID from s.State, while honoring disk-side revocations of enrolled
+// devices), or from s.State when gateway-state.json has not been created yet.
+func (s *EnrollServer) baseStateFromDisk(prior *state.GatewayState) *state.GatewayState {
+	if prior == nil {
+		if s.State != nil {
+			return cloneGatewayState(s.State)
+		}
+		return &state.GatewayState{Version: state.CurrentVersion}
+	}
+	out := cloneGatewayState(prior)
+	if s.State == nil {
+		return out
+	}
+	haveAgents := make(map[string]bool, len(out.Agents))
+	for _, a := range out.Agents {
+		haveAgents[a.Name] = true
+	}
+	for _, a := range s.State.Agents {
+		if a.DeviceID == "" && !haveAgents[a.Name] {
+			cp := a
+			cp.AllowedDaemons = append([]string(nil), a.AllowedDaemons...)
+			out.Agents = append(out.Agents, cp)
+		}
+	}
+	haveDaemons := make(map[string]bool, len(out.Daemons))
+	for _, d := range out.Daemons {
+		haveDaemons[d.Name] = true
+	}
+	for _, d := range s.State.Daemons {
+		if d.DeviceID == "" && !haveDaemons[d.Name] {
+			out.Daemons = append(out.Daemons, d)
+		}
+	}
+	return out
+}
+
+func cloneGatewayState(in *state.GatewayState) *state.GatewayState {
+	if in == nil {
+		return nil
+	}
+	cp := *in
+	if in.Agents != nil {
+		cp.Agents = make([]state.AgentEntry, len(in.Agents))
+		for i, a := range in.Agents {
+			cp.Agents[i] = a
+			if a.AllowedDaemons != nil {
+				cp.Agents[i].AllowedDaemons = append([]string(nil), a.AllowedDaemons...)
+			}
+		}
+	}
+	if in.Daemons != nil {
+		cp.Daemons = append([]state.DaemonEntry(nil), in.Daemons...)
+	}
+	return &cp
 }
 
 func randomBase64(nBytes int) (string, error) {

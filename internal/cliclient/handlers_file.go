@@ -76,7 +76,12 @@ func (r *Router) ReadFileHandler(ctx context.Context, raw json.RawMessage) (any,
 				}
 				return buildReadFileResult(content, c), nil
 			case proto.FrameTypeError:
-				return mcpErrorResult(errcode.New(string(f.Payload), "daemon error")), nil
+				code, detail := errcode.DecodeFramePayload(f.Payload)
+				msg := "read_file: " + code
+				if detail != "" {
+					msg = msg + " (" + detail + ")"
+				}
+				return mcpErrorResult(errcode.New(code, msg)), nil
 			}
 		}
 	}
@@ -206,7 +211,12 @@ func (r *Router) WriteFileHandler(ctx context.Context, raw json.RawMessage) (any
 					},
 				}, nil
 			case proto.FrameTypeError:
-				return mcpErrorResult(errcode.New(string(f.Payload), "daemon error")), nil
+				code, detail := errcode.DecodeFramePayload(f.Payload)
+				msg := "write_file: " + code
+				if detail != "" {
+					msg = msg + " (" + detail + ")"
+				}
+				return mcpErrorResult(errcode.New(code, msg)), nil
 			}
 		}
 	}

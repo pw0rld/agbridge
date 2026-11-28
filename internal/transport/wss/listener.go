@@ -3,13 +3,23 @@ package wss
 import (
 	"context"
 	"crypto/tls"
+	"errors"
+	"log/slog"
 	"net"
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/gorilla/websocket"
 	"github.com/pw0rld/agbridge/internal/transport"
+)
+
+const (
+	nonWSReadTimeout   = 15 * time.Second
+	nonWSWriteTimeout  = 15 * time.Second
+	httpIdleTimeout    = 60 * time.Second
+	maxHTTPHeaderBytes = 1 << 20 // 1 MiB
 )
 
 // Listener wraps a TLS listener + HTTP server doing websocket upgrade.
@@ -35,6 +45,9 @@ func Listen(ctx context.Context, addr string, tlsCfg *tls.Config) (*Listener, er
 // handler regardless of path; everything else falls through to extra
 // (which receives a 404 for unknown paths).
 func ListenWithHandler(ctx context.Context, addr string, tlsCfg *tls.Config, extra http.Handler) (*Listener, error) {
+	if tlsCfg == nil {
+		return nil, errors.New("wss: nil tls.Config")
+	}
 	if tlsCfg.MinVersion == 0 {
 		tlsCfg = tlsCfg.Clone()
 		tlsCfg.MinVersion = tls.VersionTLS13
@@ -50,6 +63,7 @@ func ListenWithHandler(ctx context.Context, addr string, tlsCfg *tls.Config, ext
 	}
 	up := websocket.Upgrader{HandshakeTimeout: handshakeTimeout}
 	wsHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(handshakeTimeout))
 		ws, err := up.Upgrade(w, r, nil)
 		if err != nil {
 			return
@@ -67,14 +81,26 @@ func ListenWithHandler(ctx context.Context, addr string, tlsCfg *tls.Config, ext
 			wsHandler.ServeHTTP(w, r)
 			return
 		}
+		rc := http.NewResponseController(w)
+		_ = rc.SetReadDeadline(time.Now().Add(nonWSReadTimeout))
+		_ = rc.SetWriteDeadline(time.Now().Add(nonWSWriteTimeout))
 		if extra != nil {
 			extra.ServeHTTP(w, r)
 			return
 		}
 		http.NotFound(w, r)
 	})
-	l.httpSrv = &http.Server{Handler: root, ReadHeaderTimeout: handshakeTimeout}
-	go l.httpSrv.Serve(ln)
+	l.httpSrv = &http.Server{
+		Handler:           root,
+		ReadHeaderTimeout: handshakeTimeout,
+		IdleTimeout:       httpIdleTimeout,
+		MaxHeaderBytes:    maxHTTPHeaderBytes,
+	}
+	go func() {
+		if err := l.httpSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
+			slog.Error("wss http server exited", "err", err)
+		}
+	}()
 	return l, nil
 }
 

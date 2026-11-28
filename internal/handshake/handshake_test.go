@@ -57,3 +57,26 @@ func TestHelloDaemonNegotiatesSessionLifecycle(t *testing.T) {
 		t.Fatalf("decode legacy: %+v, %v", legacy, err)
 	}
 }
+
+func TestHelloBridgeNegotiatesStatusOnly(t *testing.T) {
+	hello := Hello{
+		Role:         "bridge",
+		Name:         "claude-laptop",
+		Secret:       "api-key",
+		TargetDaemon: "lab01",
+		StatusOnly:   true,
+	}
+	payload, err := hello.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := DecodeHello(payload)
+	if err != nil || decoded != hello {
+		t.Fatalf("decode status-only hello: %+v, %v", decoded, err)
+	}
+	legacyPayload := payload[:len(payload)-len(StatusProbeV1)]
+	legacy, err := DecodeHello(legacyPayload)
+	if err != nil || legacy.StatusOnly || legacy.TargetDaemon != "lab01" {
+		t.Fatalf("decode legacy bridge hello: %+v, %v", legacy, err)
+	}
+}

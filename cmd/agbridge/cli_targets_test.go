@@ -47,6 +47,7 @@ func TestTargetsJSON(t *testing.T) {
 	dir := t.TempDir()
 	st := &state.BridgeState{
 		Version:       state.CurrentVersion,
+		AgentName:     "alice",
 		DefaultTarget: "dev1",
 		KnownDaemons: map[string]state.DaemonRef{
 			"dev1": {DeviceID: "d1", Pubkey: "p1", PinSource: "tofu", FirstSeen: time.Now()},

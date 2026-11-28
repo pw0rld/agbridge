@@ -192,3 +192,29 @@ func TestKeepaliveDisable(t *testing.T) {
 		t.Errorf("Disable=true but lastPong was set: %v", client.lastPongTime())
 	}
 }
+
+func TestConnPingActiveProbe(t *testing.T) {
+	client, server, cleanup := pair(t, KeepaliveOpts{Disable: true})
+	defer cleanup()
+	stopC := driveRecv(client)
+	defer close(stopC)
+
+	// Silent peer (not driving Recv) must time out Ping quickly.
+	silentCtx, silentCancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	if err := client.Ping(silentCtx); err == nil {
+		t.Fatal("expected Ping timeout when peer reader is not running")
+	}
+	silentCancel()
+
+	// Start peer reader; Ping must succeed promptly and record LastPongAgeMs >= 0.
+	stopS := driveRecv(server)
+	defer close(stopS)
+	liveCtx, liveCancel := context.WithTimeout(context.Background(), time.Second)
+	defer liveCancel()
+	if err := client.Ping(liveCtx); err != nil {
+		t.Fatalf("expected Ping success on live peer, got %v", err)
+	}
+	if age := client.LastPongAgeMs(); age < 0 {
+		t.Fatalf("LastPongAgeMs = %d, want >= 0", age)
+	}
+}

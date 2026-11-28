@@ -67,6 +67,13 @@ type DaemonConfig struct {
 	AllowedBridgePubkeys []string `yaml:"allowed_bridge_pubkeys"` // base64 X25519 pubs; required if e2e_mode=required
 }
 
+const (
+	// DefaultAuditMaxBytes rotates gateway audit logs at 64 MiB when unset in YAML.
+	DefaultAuditMaxBytes int64 = 64 << 20
+	// DefaultAuditMaxBackups retains 5 rotated gateway audit files when unset in YAML.
+	DefaultAuditMaxBackups int = 5
+)
+
 // LoadGateway parses a gateway YAML config from path and validates it.
 func LoadGateway(path string) (*GatewayConfig, error) {
 	var cfg GatewayConfig
@@ -78,6 +85,12 @@ func LoadGateway(path string) (*GatewayConfig, error) {
 	}
 	if cfg.AuditPath == "" {
 		return nil, errors.New("config: audit_path is required")
+	}
+	if cfg.AuditMaxBytes <= 0 {
+		cfg.AuditMaxBytes = DefaultAuditMaxBytes
+	}
+	if cfg.AuditMaxBackups <= 0 {
+		cfg.AuditMaxBackups = DefaultAuditMaxBackups
 	}
 	return &cfg, nil
 }
