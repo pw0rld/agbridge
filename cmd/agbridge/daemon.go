@@ -85,7 +85,12 @@ func newDaemonCmd() *cobra.Command {
 					}
 					conn, lifecycle = cc, negotiated
 					return nil
-				}, dialer.Options{}); err != nil {
+				}, dialer.Options{
+					OnRetry: func(attempt int, err error, backoff time.Duration) {
+						fmt.Fprintf(os.Stderr, "daemon: dial attempt %d failed (%v), retrying in %s\n",
+							attempt+1, err, backoff.Round(time.Millisecond))
+					},
+				}); err != nil {
 					return nil
 				}
 				fmt.Fprintln(os.Stderr, "daemon: handshake ok, awaiting Route frames")

@@ -22,6 +22,7 @@ var (
 	ErrReqIDTooLong    = errors.New("proto: reqid exceeds 64 KB")
 	ErrPayloadTooLong  = errors.New("proto: payload exceeds 64 MB")
 	ErrShortFrame      = errors.New("proto: frame truncated")
+	ErrTrailingBytes   = errors.New("proto: trailing bytes after frame")
 	ErrVersionMismatch = errors.New("proto: protocol version mismatch")
 )
 
@@ -102,7 +103,7 @@ type Frame struct {
 //
 // All multi-byte integers are big-endian.
 func (f Frame) Encode() ([]byte, error) {
-	if len(f.ReqID) > maxReqIDLen {
+	if len(f.ReqID) >= maxReqIDLen {
 		return nil, ErrReqIDTooLong
 	}
 	if len(f.Payload) > maxPayloadLen {
@@ -152,6 +153,9 @@ func Decode(b []byte) (Frame, error) {
 	}
 	if len(b) < off+plLen {
 		return Frame{}, ErrShortFrame
+	}
+	if len(b) != off+plLen {
+		return Frame{}, ErrTrailingBytes
 	}
 	f.Payload = make([]byte, plLen)
 	copy(f.Payload, b[off:off+plLen])

@@ -2,6 +2,7 @@ package tools
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -17,6 +18,10 @@ import (
 
 	"github.com/pw0rld/agbridge/internal/fileproto"
 )
+
+// BackupDirName is the hidden per-directory folder where EditFile stores
+// pre-edit .bak.* snapshots so working trees and grep results stay clean.
+const BackupDirName = ".agbridge-backups"
 
 // matchLines returns the 1-indexed line numbers where needle starts within
 // body. Used by edit_file ambiguous_match error to tell the AI exactly
@@ -58,12 +63,13 @@ func joinInts(xs []int, sep string) string {
 //
 // The write is atomic via temp + rename in the same directory.
 // maxBytes caps both the read and the resulting file size; a file
-// larger than maxBytes returns exceeds_max_size before any read.
+// larger than maxBytes returns exceeds_max_size before any write.
 //
 // Returned FileComplete uses these codes:
-//   not_found, exceeds_max_size, bad_payload,
-//   old_string_not_found, ambiguous_match, open_failed, read_failed,
-//   tmp_create_failed, write_failed, rename_failed, close_failed.
+//
+//	not_found, is_a_directory, symlink_forbidden, exceeds_max_size, bad_payload,
+//	old_string_not_found, ambiguous_match, open_failed, read_failed,
+//	tmp_create_failed, chmod_failed, write_failed, rename_failed, close_failed.
 //
 // Error (the Go return) is only set for ctx cancellation; everything
 // else is encoded in FileComplete.Err for the bridge to surface.
@@ -75,12 +81,21 @@ func EditFile(ctx context.Context, req fileproto.FileEditRequest, maxBytes int64
 		}, nil
 	}
 
-	info, err := os.Stat(req.Path)
+	info, err := os.Lstat(req.Path)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return fileproto.FileComplete{Err: "not_found"}, nil
 		}
-		return fileproto.FileComplete{Err: "open_failed"}, nil
+		return fileproto.FileComplete{Err: "open_failed", ErrDetail: err.Error()}, nil
+	}
+	if info.IsDir() {
+		return fileproto.FileComplete{Err: "is_a_directory", ErrDetail: "target path is a directory"}, nil
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fileproto.FileComplete{Err: "symlink_forbidden", ErrDetail: "refusing to edit symlink"}, nil
+	}
+	if !info.Mode().IsRegular() {
+		return fileproto.FileComplete{Err: "open_failed", ErrDetail: "target path is not a regular file"}, nil
 	}
 	if info.Size() > maxBytes {
 		return fileproto.FileComplete{Size: info.Size(), Err: "exceeds_max_size"}, nil
@@ -90,12 +105,19 @@ func EditFile(ctx context.Context, req fileproto.FileEditRequest, maxBytes int64
 	// 10 MB cap fits any file an AI agent should be hand-editing).
 	src, err := os.Open(req.Path)
 	if err != nil {
-		return fileproto.FileComplete{Err: "open_failed"}, nil
+		return fileproto.FileComplete{Err: "open_failed", ErrDetail: err.Error()}, nil
+	}
+	if fInfo, stErr := src.Stat(); stErr != nil || !fInfo.Mode().IsRegular() {
+		_ = src.Close()
+		if stErr == nil && fInfo.IsDir() {
+			return fileproto.FileComplete{Err: "is_a_directory", ErrDetail: "target path is a directory"}, nil
+		}
+		return fileproto.FileComplete{Err: "open_failed", ErrDetail: "target is not a regular file"}, nil
 	}
 	contents, err := io.ReadAll(io.LimitReader(src, maxBytes+1))
 	_ = src.Close()
 	if err != nil {
-		return fileproto.FileComplete{Err: "read_failed"}, nil
+		return fileproto.FileComplete{Err: "read_failed", ErrDetail: err.Error()}, nil
 	}
 	if int64(len(contents)) > maxBytes {
 		return fileproto.FileComplete{Size: int64(len(contents)), Err: "exceeds_max_size"}, nil
@@ -126,31 +148,25 @@ func EditFile(ctx context.Context, req fileproto.FileEditRequest, maxBytes int64
 	} else {
 		next = strings.Replace(body, req.OldString, req.NewString, 1)
 	}
-
-	// Backup original before atomic rewrite. AI agents misjudge old_string
-	// context routinely; .bak gives operators a one-shot undo path. Filename
-	// embeds a content hash so concurrent edits don't collide, and timestamp
-	// so the operator can pick the right one.
-	backupPath := ""
-	if len(contents) > 0 {
-		stamp := time.Now().UTC().Format("20060102T150405")
-		h := sha256.Sum256(contents)
-		backupPath = req.Path + ".bak." + stamp + "." + hex.EncodeToString(h[:4])
-		if err := os.WriteFile(backupPath, contents, info.Mode().Perm()); err != nil {
-			// Non-fatal: log via err return path but don't block the edit.
-			// AI agents would rather have an edit succeed without backup
-			// than lose all guarantees. Backup failures are rare (disk
-			// full or perms).
-			backupPath = ""
-		}
+	if int64(len(next)) > maxBytes {
+		return fileproto.FileComplete{
+			Size:      int64(len(next)),
+			Err:       "exceeds_max_size",
+			ErrDetail: fmt.Sprintf("edited content (%d bytes) exceeds max %d bytes", len(next), maxBytes),
+		}, nil
 	}
 
-	// Atomic: write tmp in same dir, fsync, rename. Same pattern as
-	// internal/tools/writefile.go to keep failure semantics consistent.
+	// Backup original into .agbridge-backups/ before atomic rewrite.
+	backupPath := ""
+	if len(contents) > 0 {
+		backupPath = writeEditBackup(req.Path, contents)
+	}
+
+	// Atomic: write tmp in same dir, chmod before close, fsync, rename.
 	dir := filepath.Dir(req.Path)
 	tmp, err := os.CreateTemp(dir, ".agbridge-edit-*")
 	if err != nil {
-		return fileproto.FileComplete{Err: "tmp_create_failed"}, nil
+		return fileproto.FileComplete{Err: "tmp_create_failed", ErrDetail: err.Error()}, nil
 	}
 	tmpPath := tmp.Name()
 	cleanup := func() { _ = os.Remove(tmpPath) }
@@ -158,25 +174,25 @@ func EditFile(ctx context.Context, req fileproto.FileEditRequest, maxBytes int64
 	if _, err := tmp.WriteString(next); err != nil {
 		_ = tmp.Close()
 		cleanup()
-		return fileproto.FileComplete{Err: "write_failed"}, nil
+		return fileproto.FileComplete{Err: "write_failed", ErrDetail: err.Error()}, nil
+	}
+	if err := tmp.Chmod(info.Mode().Perm()); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return fileproto.FileComplete{Err: "chmod_failed", ErrDetail: err.Error()}, nil
 	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
 		cleanup()
-		return fileproto.FileComplete{Err: "write_failed"}, nil
+		return fileproto.FileComplete{Err: "write_failed", ErrDetail: err.Error()}, nil
 	}
 	if err := tmp.Close(); err != nil {
 		cleanup()
-		return fileproto.FileComplete{Err: "close_failed"}, nil
-	}
-	// Preserve original mode.
-	if err := os.Chmod(tmpPath, info.Mode().Perm()); err != nil {
-		// non-fatal: continue with whatever mode CreateTemp used.
-		_ = err
+		return fileproto.FileComplete{Err: "close_failed", ErrDetail: err.Error()}, nil
 	}
 	if err := os.Rename(tmpPath, req.Path); err != nil {
 		cleanup()
-		return fileproto.FileComplete{Err: "rename_failed"}, nil
+		return fileproto.FileComplete{Err: "rename_failed", ErrDetail: err.Error()}, nil
 	}
 
 	// GC old backups so successive edits don't leave an unbounded trail
@@ -192,37 +208,94 @@ func EditFile(ctx context.Context, req fileproto.FileEditRequest, maxBytes int64
 	}, nil
 }
 
+func backupDirFor(path string) string {
+	return filepath.Join(filepath.Dir(path), BackupDirName)
+}
+
+func writeEditBackup(path string, contents []byte) string {
+	backupDir := backupDirFor(path)
+	if err := os.MkdirAll(backupDir, 0o700); err != nil {
+		return ""
+	}
+	if dirInfo, err := os.Lstat(backupDir); err != nil || !dirInfo.IsDir() || dirInfo.Mode()&os.ModeSymlink != 0 {
+		return ""
+	}
+	_ = os.Chmod(backupDir, 0o700)
+
+	stamp := time.Now().UTC().Format("20060102T150405")
+	h := sha256.Sum256(contents)
+	basePrefix := filepath.Base(path) + ".bak." + stamp + "." + hex.EncodeToString(h[:4])
+
+	for attempt := 0; attempt < 8; attempt++ {
+		name := basePrefix
+		if attempt > 0 {
+			var suffix [2]byte
+			_, _ = rand.Read(suffix[:])
+			name = basePrefix + "." + hex.EncodeToString(suffix[:])
+		}
+		candidate := filepath.Join(backupDir, name)
+		bf, err := os.OpenFile(candidate, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err != nil {
+			if errors.Is(err, fs.ErrExist) {
+				continue
+			}
+			return ""
+		}
+		_, werr := bf.Write(contents)
+		if werr == nil {
+			_ = bf.Sync()
+		}
+		cerr := bf.Close()
+		if werr != nil || cerr != nil {
+			_ = os.Remove(candidate)
+			return ""
+		}
+		return candidate
+	}
+	return ""
+}
+
 // BackupRetainCount is the per-file cap on .bak.* files; older backups
 // are deleted when each successful edit creates a new one. v0.3 default
 // 5 — enough for an undo trail without unbounded disk growth.
 const BackupRetainCount = 5
 
-// pruneOldBackups deletes the oldest .bak.* siblings of path, keeping
-// at most keep. Determined by mtime descending so the most recent
-// backup files (whichever they are) survive.
+// pruneOldBackups deletes the oldest .bak.* backups of path inside
+// .agbridge-backups, keeping at most keep sorted by mtime descending.
 func pruneOldBackups(path string, keep int) {
 	if keep <= 0 {
 		return
 	}
-	matches, err := filepath.Glob(path + ".bak.*")
-	if err != nil || len(matches) <= keep {
+	bdir := backupDirFor(path)
+	dirents, err := os.ReadDir(bdir)
+	if err != nil {
 		return
 	}
+	prefix := filepath.Base(path) + ".bak."
 	type entry struct {
-		name string
-		mod  int64
+		fullPath string
+		mod      int64
 	}
-	entries := make([]entry, 0, len(matches))
-	for _, m := range matches {
-		info, err := os.Stat(m)
+	entries := make([]entry, 0, len(dirents))
+	for _, d := range dirents {
+		if d.IsDir() || !strings.HasPrefix(d.Name(), prefix) {
+			continue
+		}
+		info, err := d.Info()
 		if err != nil {
 			continue
 		}
-		entries = append(entries, entry{name: m, mod: info.ModTime().UnixNano()})
+		entries = append(entries, entry{
+			fullPath: filepath.Join(bdir, d.Name()),
+			mod:      info.ModTime().UnixNano(),
+		})
+	}
+	if len(entries) <= keep {
+		return
 	}
 	// Sort descending by mtime (newest first); delete everything past keep.
 	sort.Slice(entries, func(i, j int) bool { return entries[i].mod > entries[j].mod })
 	for i := keep; i < len(entries); i++ {
-		_ = os.Remove(entries[i].name)
+		_ = os.Remove(entries[i].fullPath)
 	}
 }

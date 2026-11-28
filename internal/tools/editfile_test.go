@@ -5,12 +5,32 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/pw0rld/agbridge/internal/fileproto"
 )
+
+func listBackupsFor(path string) ([]string, error) {
+	bdir := filepath.Join(filepath.Dir(path), BackupDirName)
+	dirents, err := os.ReadDir(bdir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	prefix := filepath.Base(path) + ".bak."
+	var out []string
+	for _, d := range dirents {
+		if !d.IsDir() && strings.HasPrefix(d.Name(), prefix) {
+			out = append(out, filepath.Join(bdir, d.Name()))
+		}
+	}
+	return out, nil
+}
 
 func TestEditFileHappyPath(t *testing.T) {
 	dir := t.TempDir()
@@ -127,8 +147,21 @@ func TestEditFileWritesBackup(t *testing.T) {
 	if complete.BackupPath == "" {
 		t.Fatal("BackupPath should be set after successful edit")
 	}
-	if !strings.HasPrefix(complete.BackupPath, path+".bak.") {
-		t.Errorf("BackupPath should start with %s.bak.: got %s", path, complete.BackupPath)
+	wantPrefix := filepath.Join(dir, BackupDirName, "orig.txt.bak.")
+	if !strings.HasPrefix(complete.BackupPath, wantPrefix) {
+		t.Errorf("BackupPath should start with %s: got %s", wantPrefix, complete.BackupPath)
+	}
+	// Working directory itself must NOT contain sibling .bak.* files.
+	if siblings, _ := filepath.Glob(path + ".bak.*"); len(siblings) != 0 {
+		t.Errorf("unexpected sibling .bak files in working tree: %v", siblings)
+	}
+	if runtime.GOOS != "windows" {
+		if dInfo, err := os.Stat(filepath.Join(dir, BackupDirName)); err != nil || dInfo.Mode().Perm() != 0o700 {
+			t.Errorf("backup dir mode = %v (%v), want 0700", dInfo, err)
+		}
+		if bInfo, err := os.Stat(complete.BackupPath); err != nil || bInfo.Mode().Perm() != 0o600 {
+			t.Errorf("backup file mode = %v (%v), want 0600", bInfo, err)
+		}
 	}
 	backupBytes, err := os.ReadFile(complete.BackupPath)
 	if err != nil {
@@ -162,11 +195,12 @@ func TestEditFileBackupGCKeepsOnlyN(t *testing.T) {
 		if complete.Err != "" {
 			t.Fatalf("edit %d err: %q", i, complete.Err)
 		}
-		// Sleep a hair so mtimes are distinct (POSIX nanosecond res not
-		// always reliable, especially on tmpfs).
 		time.Sleep(2 * time.Millisecond)
 	}
-	matches, _ := filepath.Glob(path + ".bak.*")
+	matches, err := listBackupsFor(path)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(matches) != BackupRetainCount {
 		t.Fatalf("expected exactly %d backups after GC, got %d: %v",
 			BackupRetainCount, len(matches), matches)
@@ -179,8 +213,6 @@ func TestEditFileBackupGCKeepsOnlyN(t *testing.T) {
 }
 
 func TestEditFileBackupGCKeepsNewest(t *testing.T) {
-	// After GC, the surviving backups should be the most recent ones —
-	// older ones get deleted.
 	dir := t.TempDir()
 	path := filepath.Join(dir, "f.txt")
 	_ = os.WriteFile(path, []byte("step-0"), 0o644)
@@ -196,24 +228,23 @@ func TestEditFileBackupGCKeepsNewest(t *testing.T) {
 		}
 		time.Sleep(2 * time.Millisecond)
 	}
-	matches, _ := filepath.Glob(path + ".bak.*")
+	matches, err := listBackupsFor(path)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(matches) != BackupRetainCount {
 		t.Fatalf("expected %d, got %d", BackupRetainCount, len(matches))
 	}
-	// Among surviving backups, the contents should cover the LATEST
-	// pre-edit states (step-3 through step-7), not the earliest.
 	versions := map[string]bool{}
 	for _, m := range matches {
 		body, _ := os.ReadFile(m)
 		versions[string(body)] = true
 	}
-	// The first 3 pre-edit states (step-0, step-1, step-2) should have been GC'd.
 	for _, gone := range []string{"step-0", "step-1", "step-2"} {
 		if versions[gone] {
 			t.Errorf("expected %q to be GC'd, but it survived", gone)
 		}
 	}
-	// The last few (step-5..step-7) must survive.
 	for _, kept := range []string{"step-5", "step-6", "step-7"} {
 		if !versions[kept] {
 			t.Errorf("expected %q to survive GC, but it was deleted", kept)
@@ -222,9 +253,6 @@ func TestEditFileBackupGCKeepsNewest(t *testing.T) {
 }
 
 func TestEditFileBackupNotCreatedOnPreCheckErrors(t *testing.T) {
-	// If the edit fails its pre-checks (not_found /
-	// old_string_not_found / ambiguous_match / etc.), no backup should
-	// be written and BackupPath should be empty.
 	dir := t.TempDir()
 	path := filepath.Join(dir, "f.txt")
 	_ = os.WriteFile(path, []byte("hello"), 0o644)
@@ -237,7 +265,7 @@ func TestEditFileBackupNotCreatedOnPreCheckErrors(t *testing.T) {
 	if complete.BackupPath != "" {
 		t.Errorf("BackupPath should be empty when edit fails: got %q", complete.BackupPath)
 	}
-	matches, _ := filepath.Glob(path + ".bak.*")
+	matches, _ := listBackupsFor(path)
 	if len(matches) != 0 {
 		t.Errorf("no .bak file should exist after failed edit, got: %v", matches)
 	}
@@ -283,11 +311,97 @@ func TestEditFileExceedsMaxSize(t *testing.T) {
 	}
 }
 
+func TestEditFilePostReplaceExceedsMaxSize(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "expand.txt")
+	orig := "a\na\na\na\na\n" // 10 bytes, <= maxBytes=20
+	_ = os.WriteFile(path, []byte(orig), 0o644)
+
+	complete, err := EditFile(context.Background(),
+		fileproto.FileEditRequest{
+			Path:       path,
+			OldString:  "a",
+			NewString:  "0123456789", // 5 * 10 + 5 = 55 bytes > 20
+			ReplaceAll: true,
+		},
+		20)
+	if err != nil {
+		t.Fatalf("EditFile: %v", err)
+	}
+	if complete.Err != "exceeds_max_size" {
+		t.Fatalf("expected exceeds_max_size after expansion, got %q (%s)", complete.Err, complete.ErrDetail)
+	}
+	got, _ := os.ReadFile(path)
+	if string(got) != orig {
+		t.Errorf("file should remain untouched when replacement exceeds maxBytes, got %q", got)
+	}
+	if matches, _ := listBackupsFor(path); len(matches) != 0 {
+		t.Errorf("no backup should be written when replacement exceeds maxBytes: %v", matches)
+	}
+}
+
+func TestEditFileRejectsDirectory(t *testing.T) {
+	dir := t.TempDir()
+	complete, err := EditFile(context.Background(),
+		fileproto.FileEditRequest{Path: dir, OldString: "a", NewString: "b"},
+		1<<20)
+	if err != nil {
+		t.Fatalf("EditFile: %v", err)
+	}
+	if complete.Err != "is_a_directory" {
+		t.Errorf("expected is_a_directory, got %q (%s)", complete.Err, complete.ErrDetail)
+	}
+}
+
+func TestEditFileRejectsSymlink(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "real.txt")
+	_ = os.WriteFile(target, []byte("secret"), 0o600)
+	link := filepath.Join(dir, "link.txt")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+
+	complete, err := EditFile(context.Background(),
+		fileproto.FileEditRequest{Path: link, OldString: "secret", NewString: "hacked"},
+		1<<20)
+	if err != nil {
+		t.Fatalf("EditFile: %v", err)
+	}
+	if complete.Err != "symlink_forbidden" {
+		t.Errorf("expected symlink_forbidden, got %q (%s)", complete.Err, complete.ErrDetail)
+	}
+	got, _ := os.ReadFile(target)
+	if string(got) != "secret" {
+		t.Errorf("symlink target was modified: %q", got)
+	}
+}
+
+func TestEditFileSameContentRapidBackupsOExcl(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "toggle.txt")
+	_ = os.WriteFile(path, []byte("alpha"), 0o644)
+
+	// Toggle alpha -> beta -> alpha -> beta rapidly within the same second.
+	for i := 0; i < 4; i++ {
+		old, nw := "alpha", "beta"
+		if i%2 == 1 {
+			old, nw = "beta", "alpha"
+		}
+		c, err := EditFile(context.Background(),
+			fileproto.FileEditRequest{Path: path, OldString: old, NewString: nw},
+			1<<20)
+		if err != nil || c.Err != "" || c.BackupPath == "" {
+			t.Fatalf("step %d failed: complete=%+v err=%v", i, c, err)
+		}
+	}
+	matches, _ := listBackupsFor(path)
+	if len(matches) != 4 {
+		t.Errorf("expected 4 distinct O_EXCL backups, got %d: %v", len(matches), matches)
+	}
+}
+
 func TestEditFileAtomicOnFailure(t *testing.T) {
-	// After a successful edit, the file should reflect new content. We
-	// can't easily inject a mid-write failure here, but we can at least
-	// verify the file's i-node-stable behavior: original file is unchanged
-	// when EditFile returns an error code that is supposed to be no-op.
 	dir := t.TempDir()
 	path := filepath.Join(dir, "f.txt")
 	_ = os.WriteFile(path, []byte("orig"), 0o644)

@@ -80,3 +80,45 @@ func TestStatNotFound(t *testing.T) {
 		t.Errorf("got err=%q entry=%v", resp.Err, resp.Entry)
 	}
 }
+
+func TestStatFollowSymlinks(t *testing.T) {
+	dir := t.TempDir()
+	subDir := filepath.Join(dir, "real-dir")
+	if err := os.Mkdir(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dirLink := filepath.Join(dir, "link-dir")
+	if err := os.Symlink(subDir, dirLink); err != nil {
+		t.Skipf("symlinks unavailable in test environment: %v", err)
+	}
+
+	// Default (FollowSymlinks=false): Lstat reports "symlink".
+	lstatResp := Stat(fsproto.StatRequest{Path: dirLink})
+	if lstatResp.Err != "" || lstatResp.Entry == nil {
+		t.Fatalf("Lstat symlink failed: %+v", lstatResp)
+	}
+	if lstatResp.Entry.Type != "symlink" {
+		t.Errorf("FollowSymlinks=false Type = %q, want symlink", lstatResp.Entry.Type)
+	}
+
+	// FollowSymlinks=true: Stat resolves target as "dir".
+	followResp := Stat(fsproto.StatRequest{Path: dirLink, FollowSymlinks: true})
+	if followResp.Err != "" || followResp.Entry == nil {
+		t.Fatalf("Stat(FollowSymlinks=true) failed: %+v", followResp)
+	}
+	if followResp.Entry.Type != "dir" {
+		t.Errorf("FollowSymlinks=true Type = %q, want dir", followResp.Entry.Type)
+	}
+
+	// Dangling symlink: Lstat succeeds ("symlink"), FollowSymlinks=true returns "not_found".
+	brokenLink := filepath.Join(dir, "broken-link")
+	if err := os.Symlink(filepath.Join(dir, "missing-target"), brokenLink); err != nil {
+		t.Fatal(err)
+	}
+	if r := Stat(fsproto.StatRequest{Path: brokenLink}); r.Err != "" || r.Entry == nil || r.Entry.Type != "symlink" {
+		t.Errorf("dangling symlink Lstat = %+v, want symlink", r)
+	}
+	if r := Stat(fsproto.StatRequest{Path: brokenLink, FollowSymlinks: true}); r.Err != "not_found" {
+		t.Errorf("dangling symlink Stat(FollowSymlinks=true) Err = %q, want not_found", r.Err)
+	}
+}

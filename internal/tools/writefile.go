@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 
@@ -20,14 +21,35 @@ type ChunkSource func() (fileproto.FileChunk, error)
 // total bytes received.
 //
 // Returns FileComplete with Err set on user-visible failures
-// (exceeds_max_size, write_failed, source_error). The target
-// file is never partially overwritten — failures leave the original (if any)
-// in place.
+// (not_found, is_a_directory, exceeds_max_size, write_failed, source_error).
+// The target file is never partially overwritten — failures leave the original
+// (if any) in place.
 func WriteFile(ctx context.Context, req fileproto.FileWriteRequest, maxBytes int64, nextChunk ChunkSource) (fileproto.FileComplete, error) {
+	if req.Path == "" {
+		return fileproto.FileComplete{Err: "bad_payload", ErrDetail: "path is required"}, nil
+	}
+	if info, err := os.Lstat(req.Path); err == nil && info.IsDir() {
+		return fileproto.FileComplete{Err: "is_a_directory", ErrDetail: "target path is a directory"}, nil
+	}
+
 	dir := filepath.Dir(req.Path)
+	dirInfo, err := os.Stat(dir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return fileproto.FileComplete{Err: "not_found", ErrDetail: "parent directory does not exist: " + dir}, nil
+		}
+		return fileproto.FileComplete{Err: "tmp_create_failed", ErrDetail: err.Error()}, nil
+	}
+	if !dirInfo.IsDir() {
+		return fileproto.FileComplete{Err: "not_a_directory", ErrDetail: "parent path is not a directory: " + dir}, nil
+	}
+
 	tmp, err := os.CreateTemp(dir, ".agbridge-write-*")
 	if err != nil {
-		return fileproto.FileComplete{Err: "tmp_create_failed"}, nil
+		if errors.Is(err, fs.ErrNotExist) {
+			return fileproto.FileComplete{Err: "not_found", ErrDetail: err.Error()}, nil
+		}
+		return fileproto.FileComplete{Err: "tmp_create_failed", ErrDetail: err.Error()}, nil
 	}
 	tmpPath := tmp.Name()
 	cleanupTmp := func() {
@@ -64,7 +86,7 @@ func WriteFile(ctx context.Context, req fileproto.FileWriteRequest, maxBytes int
 		}
 	}
 
-	mode, err := replacementMode(req.Path, req.Mode, 0o644)
+	mode, err := replacementMode(req.Path, req.Mode, 0o600)
 	if err != nil {
 		cleanupTmp()
 		return fileproto.FileComplete{Size: total, Err: "stat_failed", ErrDetail: err.Error()}, nil
@@ -87,7 +109,10 @@ func WriteFile(ctx context.Context, req fileproto.FileWriteRequest, maxBytes int
 	}
 	if err := os.Rename(tmpPath, req.Path); err != nil {
 		_ = os.Remove(tmpPath)
-		return fileproto.FileComplete{Size: total, Err: "rename_failed"}, nil
+		if info, stErr := os.Lstat(req.Path); stErr == nil && info.IsDir() {
+			return fileproto.FileComplete{Size: total, Err: "is_a_directory", ErrDetail: "target path is a directory"}, nil
+		}
+		return fileproto.FileComplete{Size: total, Err: "rename_failed", ErrDetail: err.Error()}, nil
 	}
 	return fileproto.FileComplete{Size: total, Sha256: hex.EncodeToString(hasher.Sum(nil))}, nil
 }

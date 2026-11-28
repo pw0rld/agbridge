@@ -51,7 +51,13 @@ func TestExecChunkRoundTrip(t *testing.T) {
 }
 
 func TestExecCompleteRoundTrip(t *testing.T) {
-	c := ExecComplete{ExitCode: 0, DurationMs: 42, TimedOut: false, Truncated: true}
+	c := ExecComplete{
+		ExitCode:   0,
+		DurationMs: 42,
+		TimedOut:   false,
+		Truncated:  true,
+		DroppedEnv: []string{"AWS_SECRET_ACCESS_KEY", "SECRET_TOKEN"},
+	}
 	b, err := c.Encode()
 	if err != nil {
 		t.Fatalf("encode: %v", err)
@@ -62,5 +68,8 @@ func TestExecCompleteRoundTrip(t *testing.T) {
 	}
 	if got.ExitCode != 0 || got.DurationMs != 42 || got.Truncated != true {
 		t.Errorf("got %+v", got)
+	}
+	if len(got.DroppedEnv) != 2 || got.DroppedEnv[0] != "AWS_SECRET_ACCESS_KEY" || got.DroppedEnv[1] != "SECRET_TOKEN" {
+		t.Errorf("DroppedEnv mismatch: %+v", got.DroppedEnv)
 	}
 }

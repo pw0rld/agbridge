@@ -5,7 +5,7 @@ package dialer
 
 import (
 	"context"
-	"math/rand"
+	"math/rand/v2"
 	"time"
 )
 
@@ -16,9 +16,14 @@ type Options struct {
 	Cap    time.Duration
 	Jitter float64 // fraction of the delay used as ±jitter; 0 disables
 
+	// OnRetry is invoked after each failed dial attempt (when ctx is still
+	// active) with the 0-based attempt index, the dial error, and the computed
+	// backoff duration before sleeping.
+	OnRetry func(attempt int, err error, backoff time.Duration)
+
 	// sleep is a seam for tests. Defaults to a context-aware sleep when nil.
 	sleep func(time.Duration)
-	// rand is a seam for tests. Defaults to a package-private prng when nil.
+	// rand is a seam for tests. Defaults to concurrency-safe math/rand/v2 when nil.
 	rand func() float64
 }
 
@@ -34,13 +39,17 @@ func Loop(ctx context.Context, dial func(context.Context) error, opts Options) e
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := dial(ctx); err == nil {
+		err := dial(ctx)
+		if err == nil {
 			return nil
 		}
-		if err := ctx.Err(); err != nil {
-			return err
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
 		}
 		delay := o.delayFor(attempt)
+		if o.OnRetry != nil {
+			o.OnRetry(attempt, err, delay)
+		}
 		if o.sleep != nil {
 			o.sleep(delay)
 			continue
@@ -91,6 +100,4 @@ func (o Options) delayFor(attempt int) time.Duration {
 	return d
 }
 
-var pkgRand = rand.New(rand.NewSource(time.Now().UnixNano()))
-
-func defaultRand() float64 { return pkgRand.Float64() }
+func defaultRand() float64 { return rand.Float64() }

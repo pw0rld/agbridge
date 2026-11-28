@@ -27,8 +27,10 @@ type ListDirResponse struct {
 }
 
 // StatRequest asks for metadata of a single path.
+// When FollowSymlinks is true, symlinks are resolved via os.Stat instead of os.Lstat.
 type StatRequest struct {
-	Path string `json:"path"`
+	Path           string `json:"path"`
+	FollowSymlinks bool   `json:"follow_symlinks,omitempty"`
 }
 
 // StatResponse: Entry nil iff Err is set.

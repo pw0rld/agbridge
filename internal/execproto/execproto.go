@@ -40,11 +40,16 @@ type ExecChunk struct {
 // ExecComplete signals subprocess termination. Bridge SHOULD treat receiving
 // this as the end-of-stream marker for that request.
 type ExecComplete struct {
-	ExitCode   int  `json:"exitcode"`
-	DurationMs int  `json:"duration_ms"`
-	TimedOut   bool `json:"timed_out,omitempty"`
-	Truncated  bool `json:"truncated,omitempty"`
+	ExitCode   int      `json:"exitcode"`
+	DurationMs int      `json:"duration_ms"`
+	TimedOut   bool     `json:"timed_out,omitempty"`
+	Truncated  bool     `json:"truncated,omitempty"`
+	DroppedEnv []string `json:"dropped_env,omitempty"`
 }
+
+// ExecResponse aliases ExecComplete for callers referring to the terminal
+// exec response payload uniformly.
+type ExecResponse = ExecComplete
 
 func (r ExecRequest) Encode() ([]byte, error)  { return json.Marshal(r) }
 func (c ExecChunk) Encode() ([]byte, error)    { return json.Marshal(c) }

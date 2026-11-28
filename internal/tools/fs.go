@@ -68,7 +68,11 @@ func ListDirectoryContext(ctx context.Context, req fsproto.ListDirRequest) fspro
 
 // Stat returns metadata for a single path.
 func Stat(req fsproto.StatRequest) fsproto.StatResponse {
-	info, err := os.Lstat(req.Path)
+	statFn := os.Lstat
+	if req.FollowSymlinks {
+		statFn = os.Stat
+	}
+	info, err := statFn(req.Path)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return fsproto.StatResponse{Err: "not_found"}

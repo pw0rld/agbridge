@@ -163,7 +163,7 @@ func TestWriteAndUploadDestinationMode(t *testing.T) {
 	}{
 		{"write", func(path string, mode uint32) (fileproto.FileComplete, error) {
 			return WriteFile(ctx, fileproto.FileWriteRequest{Path: path, Mode: mode}, 1024, chunksFrom([]byte("new"), 3))
-		}, 0o644},
+		}, 0o600},
 		{"put", func(path string, mode uint32) (fileproto.FileComplete, error) {
 			req := fileproto.UploadRequest{DestPath: path, Mode: mode, CreateMode: 0o644, Source: "chunks"}
 			return UploadChunks(ctx, req, chunksFrom([]byte("new"), 3))
@@ -210,5 +210,32 @@ func TestWriteAndUploadDestinationMode(t *testing.T) {
 				t.Errorf("explicit replacement mode = %o, want 640", got)
 			}
 		})
+	}
+}
+
+func TestWriteFileParentDirNotFound(t *testing.T) {
+	dir := t.TempDir()
+	dest := filepath.Join(dir, "missing-parent", "out.txt")
+	complete, err := WriteFile(context.Background(),
+		fileproto.FileWriteRequest{Path: dest}, 1<<20,
+		chunksFrom([]byte("hello"), 5))
+	if err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	if complete.Err != "not_found" {
+		t.Errorf("expected not_found when parent dir is missing, got %q (%s)", complete.Err, complete.ErrDetail)
+	}
+}
+
+func TestWriteFileRejectsDirectory(t *testing.T) {
+	dir := t.TempDir()
+	complete, err := WriteFile(context.Background(),
+		fileproto.FileWriteRequest{Path: dir}, 1<<20,
+		chunksFrom([]byte("hello"), 5))
+	if err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	if complete.Err != "is_a_directory" {
+		t.Errorf("expected is_a_directory, got %q (%s)", complete.Err, complete.ErrDetail)
 	}
 }

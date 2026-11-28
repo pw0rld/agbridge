@@ -43,10 +43,42 @@ func TestFrameEncodeBasic(t *testing.T) {
 }
 
 func TestFrameEncodeReqIDTooLong(t *testing.T) {
-	f := Frame{Type: FrameTypePing, ReqID: strings.Repeat("x", 1<<16+1)}
-	_, err := f.Encode()
-	if !errors.Is(err, ErrReqIDTooLong) {
-		t.Errorf("got %v, want ErrReqIDTooLong", err)
+	for _, n := range []int{1 << 16, 1<<16 + 1} {
+		f := Frame{Type: FrameTypePing, ReqID: strings.Repeat("x", n)}
+		_, err := f.Encode()
+		if !errors.Is(err, ErrReqIDTooLong) {
+			t.Errorf("len=%d: got %v, want ErrReqIDTooLong", n, err)
+		}
+	}
+}
+
+func TestFrameEncodeReqIDMaxBoundary(t *testing.T) {
+	maxID := strings.Repeat("r", (1<<16)-1)
+	f := Frame{Type: FrameTypePing, ReqID: maxID, Payload: []byte("ok")}
+	encoded, err := f.Encode()
+	if err != nil {
+		t.Fatalf("Encode max reqID (65535): %v", err)
+	}
+	got, err := Decode(encoded)
+	if err != nil {
+		t.Fatalf("Decode max reqID (65535): %v", err)
+	}
+	if got.ReqID != maxID || !bytes.Equal(got.Payload, []byte("ok")) {
+		t.Fatalf("round-trip mismatch at 65535 boundary: len(got.ReqID)=%d", len(got.ReqID))
+	}
+}
+
+func TestFrameDecodeRejectsTrailingBytes(t *testing.T) {
+	orig := Frame{Type: FrameTypePong, ReqID: "abc", Payload: []byte("body")}
+	encoded, err := orig.Encode()
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	for _, extra := range [][]byte{{0}, {1, 2, 3}} {
+		withTrailing := append(append([]byte(nil), encoded...), extra...)
+		if _, err := Decode(withTrailing); !errors.Is(err, ErrTrailingBytes) {
+			t.Errorf("extra=%v: got %v, want ErrTrailingBytes", extra, err)
+		}
 	}
 }
 

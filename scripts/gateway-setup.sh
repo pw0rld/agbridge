@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # agbridge gateway provisioning script.
 #
-# Generates a self-signed cert, writes gateway.yaml, installs a systemd
-# unit, and starts the service. Idempotent: re-running preserves existing
-# cert/config unless --force-* flags are passed.
+# Generates a self-signed cert, writes gateway.yaml, creates a dedicated
+# agbridge system user/group, installs a systemd unit, and starts the service.
+# Idempotent: re-running preserves existing cert/config unless --force-* flags
+# are passed.
 #
 # Usage:
 #   sudo bash gateway-setup.sh --domain agbridge.example.com
@@ -14,25 +15,32 @@
 #     | sudo bash -s -- --domain agbridge.example.com
 #
 # Flags:
-#   --domain HOST       Public hostname (required, used in cert CN + public_url)
-#   --port  N           Listen port (default 443)
-#   --config-dir DIR    Where to write cert + gateway.yaml (default /etc/agbridge)
-#   --no-systemd        Skip systemd unit install (config + cert only)
-#   --force-cert        Regenerate cert even if cert.pem already exists
-#   --force-config      Overwrite gateway.yaml even if it exists
+#   --domain HOST        Public hostname (required, used in cert CN + public_url)
+#   --port N             Listen port (default 443)
+#   --config-dir DIR     Where to write cert + gateway.yaml (default /etc/agbridge)
+#   --state-dir DIR      Gateway state directory (default /var/lib/agbridge)
+#   --log-dir DIR        Gateway audit log directory (default /var/log/agbridge)
+#   --service-user USER  System user to run gateway as (default agbridge)
+#   --no-systemd         Skip systemd unit install (config + cert + user/perms only)
+#   --force-cert         Regenerate cert even if cert.pem already exists
+#   --force-config       Overwrite gateway.yaml even if it exists
 set -euo pipefail
 
 DOMAIN=""
 PORT="443"
-CONFIG_DIR="/etc/agbridge"
-STATE_DIR="/var/lib/agbridge"
-LOG_DIR="/var/log/agbridge"
+CONFIG_DIR="${CONFIG_DIR:-/etc/agbridge}"
+STATE_DIR="${STATE_DIR:-/var/lib/agbridge}"
+LOG_DIR="${LOG_DIR:-/var/log/agbridge}"
+INSTALL_DIR="${INSTALL_DIR:-/usr/local/bin}"
+SYSTEMD_DIR="${SYSTEMD_DIR:-/etc/systemd/system}"
+SERVICE_USER="${SERVICE_USER:-agbridge}"
+SERVICE_GROUP="${SERVICE_GROUP:-}"
 NO_SYSTEMD=false
 FORCE_CERT=false
 FORCE_CONFIG=false
 
 usage() {
-  sed -n '2,21p' "$0"
+  sed -n '2,26p' "$0"
 }
 
 while [[ $# -gt 0 ]]; do
@@ -40,6 +48,9 @@ while [[ $# -gt 0 ]]; do
     --domain) DOMAIN="$2"; shift 2 ;;
     --port) PORT="$2"; shift 2 ;;
     --config-dir) CONFIG_DIR="$2"; shift 2 ;;
+    --state-dir) STATE_DIR="$2"; shift 2 ;;
+    --log-dir) LOG_DIR="$2"; shift 2 ;;
+    --service-user) SERVICE_USER="$2"; shift 2 ;;
     --no-systemd) NO_SYSTEMD=true; shift ;;
     --force-cert) FORCE_CERT=true; shift ;;
     --force-config) FORCE_CONFIG=true; shift ;;
@@ -48,36 +59,71 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if [[ -z "$SERVICE_GROUP" ]]; then
+  SERVICE_GROUP="$SERVICE_USER"
+fi
+
 if [[ -z "$DOMAIN" ]]; then
   echo "gateway-setup: --domain required" >&2
   exit 2
 fi
 
 if [[ "$(id -u)" -ne 0 ]]; then
-  echo "gateway-setup: needs root (writes /etc /var/log /etc/systemd)" >&2
+  echo "gateway-setup: needs root (writes /usr/local/bin /etc /var/log /etc/systemd)" >&2
   exit 1
 fi
 
-# 1. Install agbridge binary if missing.
-if ! command -v agbridge >/dev/null 2>&1; then
-  echo "[*] agbridge not found, installing via install.sh"
-  curl -sSL https://github.com/pw0rld/agbridge/raw/main/scripts/install.sh | bash
+# 1. Ensure system-wide binary at $INSTALL_DIR/agbridge (default /usr/local/bin/agbridge).
+TARGET_BIN="$INSTALL_DIR/agbridge"
+if [[ ! -x "$TARGET_BIN" ]]; then
+  if command -v agbridge >/dev/null 2>&1; then
+    EXISTING_BIN="$(command -v agbridge)"
+    echo "[*] installing existing agbridge binary ($EXISTING_BIN) to $TARGET_BIN"
+    mkdir -p "$INSTALL_DIR"
+    install -m 0755 "$EXISTING_BIN" "$TARGET_BIN"
+  else
+    echo "[*] agbridge not found, installing via install.sh into $INSTALL_DIR"
+    if [[ -n "${AGBRIDGE_INSTALL_SCRIPT:-}" ]]; then
+      INSTALL_DIR="$INSTALL_DIR" bash "$AGBRIDGE_INSTALL_SCRIPT"
+    else
+      curl -fsSL https://github.com/pw0rld/agbridge/raw/main/scripts/install.sh \
+        | INSTALL_DIR="$INSTALL_DIR" bash
+    fi
+  fi
 fi
-agbridge --help >/dev/null 2>&1 || {
-  echo "gateway-setup: agbridge binary broken" >&2
+"$TARGET_BIN" --help >/dev/null 2>&1 || {
+  echo "gateway-setup: agbridge binary broken at $TARGET_BIN" >&2
   exit 1
 }
 
-# 2. Create state/log/config dirs.
+# 2. Ensure dedicated system user/group and state/log/config dirs.
+NOLOGIN_SHELL="/usr/sbin/nologin"
+if [[ ! -x "$NOLOGIN_SHELL" && -x /sbin/nologin ]]; then
+  NOLOGIN_SHELL="/sbin/nologin"
+elif [[ ! -x "$NOLOGIN_SHELL" ]]; then
+  NOLOGIN_SHELL="/bin/false"
+fi
+
+if command -v groupadd >/dev/null 2>&1; then
+  if ! getent group "$SERVICE_GROUP" >/dev/null 2>&1; then
+    groupadd --system "$SERVICE_GROUP"
+  fi
+fi
+if command -v useradd >/dev/null 2>&1; then
+  if ! id -u "$SERVICE_USER" >/dev/null 2>&1; then
+    useradd --system --gid "$SERVICE_GROUP" --home-dir "$STATE_DIR" --no-create-home --shell "$NOLOGIN_SHELL" "$SERVICE_USER"
+  fi
+fi
+
 mkdir -p "$CONFIG_DIR" "$STATE_DIR" "$LOG_DIR"
-chmod 700 "$CONFIG_DIR"
+chmod 0750 "$CONFIG_DIR" "$STATE_DIR" "$LOG_DIR"
 
 # 3. Generate cert (or skip if exists).
 if [[ -f "$CONFIG_DIR/cert.pem" && "$FORCE_CERT" == false ]]; then
   echo "[*] $CONFIG_DIR/cert.pem exists, keeping (use --force-cert to regen)"
 else
   echo "[*] generating self-signed cert for $DOMAIN"
-  agbridge cert gen --cn "$DOMAIN" --out "$CONFIG_DIR"
+  "$TARGET_BIN" cert gen --cn "$DOMAIN" --out "$CONFIG_DIR"
 fi
 
 PIN=""
@@ -104,8 +150,18 @@ audit_max_backups: 5
 agents: []
 daemons: []
 EOF
-  chmod 600 "$CONFIG_DIR/gateway.yaml"
   echo "[*] wrote $CONFIG_DIR/gateway.yaml"
+fi
+
+# Enforce least-privilege file modes and ownership so User=agbridge can read
+# gateway.yaml + key.pem and write state/audit files without DynamicUser=true DAC conflicts.
+[[ -f "$CONFIG_DIR/key.pem" ]] && chmod 0600 "$CONFIG_DIR/key.pem"
+[[ -f "$CONFIG_DIR/gateway.yaml" ]] && chmod 0600 "$CONFIG_DIR/gateway.yaml"
+[[ -f "$CONFIG_DIR/cert.pem" ]] && chmod 0644 "$CONFIG_DIR/cert.pem"
+[[ -f "$CONFIG_DIR/pin.txt" ]] && chmod 0644 "$CONFIG_DIR/pin.txt"
+
+if id -u "$SERVICE_USER" >/dev/null 2>&1; then
+  chown -R "$SERVICE_USER:$SERVICE_GROUP" "$CONFIG_DIR" "$STATE_DIR" "$LOG_DIR"
 fi
 
 # 5. systemd unit.
@@ -118,7 +174,8 @@ else
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE"
   fi
 
-  cat > /etc/systemd/system/agbridge.service <<EOF
+  mkdir -p "$SYSTEMD_DIR"
+  cat > "$SYSTEMD_DIR/agbridge.service" <<EOF
 [Unit]
 Description=agbridge gateway
 Documentation=https://github.com/pw0rld/agbridge
@@ -127,12 +184,14 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/agbridge gateway --config $CONFIG_DIR/gateway.yaml --cert $CONFIG_DIR/cert.pem --key $CONFIG_DIR/key.pem
+User=$SERVICE_USER
+Group=$SERVICE_GROUP
+UMask=0077
+ExecStart=$TARGET_BIN gateway --config $CONFIG_DIR/gateway.yaml --cert $CONFIG_DIR/cert.pem --key $CONFIG_DIR/key.pem
 ExecReload=/bin/kill -HUP \$MAINPID
 Restart=on-failure
 RestartSec=3
 $CAP_LINES
-DynamicUser=true
 StateDirectory=agbridge
 LogsDirectory=agbridge
 ConfigurationDirectory=agbridge
@@ -141,6 +200,7 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
+LockPersonality=true
 
 [Install]
 WantedBy=multi-user.target
@@ -175,7 +235,7 @@ Verify from another machine:
   # fingerprint should match the pin above
 
 Issue a daemon token (run on this gateway host):
-  sudo agbridge issue-token --config $CONFIG_DIR/gateway.yaml \\
+  sudo $TARGET_BIN issue-token --config $CONFIG_DIR/gateway.yaml \\
     --role=daemon --name=lab01 --default-working-dir=/home/me/projects
 
 Service control:

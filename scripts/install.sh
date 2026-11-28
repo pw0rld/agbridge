@@ -10,14 +10,16 @@
 # isn't.
 #
 # Environment overrides:
-#   VERSION=v0.1.0-phase-b   pin a specific release (default: latest)
-#   INSTALL_DIR=/opt/bin     install path (default: $HOME/bin)
-#   REPO=user/fork           target a fork (default: pw0rld/agbridge)
+#   VERSION=v0.1.0-phase-b                pin a specific release (default: latest)
+#   INSTALL_DIR=/opt/bin                  install path (default: $HOME/bin)
+#   REPO=user/fork                        target a fork (default: pw0rld/agbridge)
+#   AGBRIDGE_INSECURE_SKIP_CHECKSUM=1     bypass SHA256SUMS verification (not recommended)
 set -euo pipefail
 
 REPO="${REPO:-pw0rld/agbridge}"
 VERSION="${VERSION:-}"
 INSTALL_DIR="${INSTALL_DIR:-$HOME/bin}"
+AGBRIDGE_INSECURE_SKIP_CHECKSUM="${AGBRIDGE_INSECURE_SKIP_CHECKSUM:-0}"
 
 OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
 EXE_SUFFIX=""
@@ -64,24 +66,33 @@ if ! curl -fsSL "$URL" -o "$TMP"; then
   exit 1
 fi
 
-# Verify checksum if SHA256SUMS exists alongside the binary.
-if curl -fsSL "$SUMS_URL" -o "$TMP.sums" 2>/dev/null; then
-  EXPECTED="$(grep " $BIN\$" "$TMP.sums" | awk '{print $1}' || true)"
-  if [ -n "$EXPECTED" ]; then
-    if command -v sha256sum >/dev/null 2>&1; then
-      ACTUAL="$(sha256sum "$TMP" | awk '{print $1}')"
-    elif command -v shasum >/dev/null 2>&1; then
-      ACTUAL="$(shasum -a 256 "$TMP" | awk '{print $1}')"
-    else
-      echo "agbridge: no sha256sum/shasum found; skipping checksum verification" >&2
-      ACTUAL="$EXPECTED"
-    fi
-    if [ "$EXPECTED" != "$ACTUAL" ]; then
-      echo "agbridge: checksum mismatch! expected $EXPECTED got $ACTUAL" >&2
-      exit 1
-    fi
-    echo "agbridge: SHA-256 verified ($ACTUAL)"
+# Verify SHA-256 checksum strictly (fail-closed unless explicitly bypassed).
+if [ "$AGBRIDGE_INSECURE_SKIP_CHECKSUM" = "1" ]; then
+  echo "agbridge: WARNING: AGBRIDGE_INSECURE_SKIP_CHECKSUM=1 set; skipping SHA-256 verification!" >&2
+else
+  if ! curl -fsSL "$SUMS_URL" -o "$TMP.sums"; then
+    echo "agbridge: failed to download SHA256SUMS from $SUMS_URL" >&2
+    exit 1
   fi
+  EXPECTED="$(awk -v bin="$BIN" '$2 == bin || $2 == "*" bin { print tolower($1) }' "$TMP.sums")"
+  MATCH_COUNT="$(printf '%s\n' "$EXPECTED" | sed '/^$/d' | wc -l | tr -d ' ')"
+  if [ "$MATCH_COUNT" -ne 1 ] || ! printf '%s' "$EXPECTED" | grep -Eq '^[0-9a-f]{64}$'; then
+    echo "agbridge: missing or invalid SHA-256 entry for $BIN in SHA256SUMS" >&2
+    exit 1
+  fi
+  if command -v sha256sum >/dev/null 2>&1; then
+    ACTUAL="$(sha256sum "$TMP" | awk '{print tolower($1)}')"
+  elif command -v shasum >/dev/null 2>&1; then
+    ACTUAL="$(shasum -a 256 "$TMP" | awk '{print tolower($1)}')"
+  else
+    echo "agbridge: neither sha256sum nor shasum is installed; cannot verify checksum" >&2
+    exit 1
+  fi
+  if [ "$EXPECTED" != "$ACTUAL" ]; then
+    echo "agbridge: checksum mismatch for $BIN! expected $EXPECTED got $ACTUAL" >&2
+    exit 1
+  fi
+  echo "agbridge: SHA-256 verified ($ACTUAL)"
 fi
 
 mkdir -p "$INSTALL_DIR"

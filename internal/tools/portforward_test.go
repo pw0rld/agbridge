@@ -2,6 +2,7 @@ package tools
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"sync"
@@ -82,12 +83,11 @@ func TestPortForwardHappy(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	done := make(chan struct{})
+	done := make(chan error, 1)
 	go func() {
-		_ = HandleStreamOpen(ctx,
+		done <- HandleStreamOpen(ctx,
 			streamproto.StreamOpen{StreamID: "s1", RemoteHost: "127.0.0.1", RemotePort: addr.Port},
 			nil, inbound, cap.send)
-		close(done)
 	}()
 
 	waitFor(t, func() bool {
@@ -114,15 +114,39 @@ func TestPortForwardHappy(t *testing.T) {
 	}, 2*time.Second, "echoed StreamData")
 
 	close(inbound)
-	<-done
-
-	closeFrame, ok := cap.firstOfType(proto.FrameTypeStreamClose)
-	if !ok {
-		t.Fatal("missing StreamClose frame")
+	if err := <-done; err != nil {
+		t.Fatalf("HandleStreamOpen returned unexpected err: %v", err)
 	}
-	sc, _ := streamproto.DecodeStreamClose(closeFrame.Payload)
+
+	frames := cap.snapshot()
+	if len(frames) == 0 || frames[len(frames)-1].Type != proto.FrameTypeStreamClose {
+		t.Fatalf("expected StreamClose to be final frame after WaitGroup drain, got %+v", frames)
+	}
+	sc, _ := streamproto.DecodeStreamClose(frames[len(frames)-1].Payload)
 	if sc.StreamID != "s1" {
 		t.Errorf("close stream_id: %q", sc.StreamID)
+	}
+}
+
+func TestPortForwardEmptyHostDefaultsLoopback(t *testing.T) {
+	addr := startEchoServer(t)
+	cap := &captureSender{}
+	inbound := make(chan streamproto.StreamData)
+	close(inbound)
+
+	err := HandleStreamOpen(context.Background(),
+		streamproto.StreamOpen{StreamID: "s-empty", RemoteHost: "", RemotePort: addr.Port},
+		nil, inbound, cap.send)
+	if err != nil {
+		t.Fatalf("HandleStreamOpen: %v", err)
+	}
+	f, ok := cap.firstOfType(proto.FrameTypeStreamAck)
+	if !ok {
+		t.Fatal("missing StreamAck")
+	}
+	ack, _ := streamproto.DecodeStreamAck(f.Payload)
+	if !ack.Ok {
+		t.Errorf("expected empty RemoteHost to connect to 127.0.0.1, got err=%q", ack.Err)
 	}
 }
 
@@ -145,6 +169,88 @@ func TestPortForwardForbiddenPort(t *testing.T) {
 	}
 	if ack.Err != "port_forbidden" {
 		t.Errorf("err: %q", ack.Err)
+	}
+}
+
+func TestPortForwardInvalidPortRange(t *testing.T) {
+	for _, badPort := range []int{-1, 0, 65536, 100000} {
+		cap := &captureSender{}
+		inbound := make(chan streamproto.StreamData)
+		err := HandleStreamOpen(context.Background(),
+			streamproto.StreamOpen{StreamID: "s-port", RemoteHost: "127.0.0.1", RemotePort: badPort},
+			nil, inbound, cap.send)
+		if err != nil {
+			t.Fatalf("port=%d HandleStreamOpen err: %v", badPort, err)
+		}
+		f, ok := cap.firstOfType(proto.FrameTypeStreamAck)
+		if !ok {
+			t.Fatalf("port=%d expected StreamAck", badPort)
+		}
+		ack, _ := streamproto.DecodeStreamAck(f.Payload)
+		if ack.Ok || ack.Err != "invalid_port" {
+			t.Errorf("port=%d got ack=%+v, want Ok=false Err=invalid_port", badPort, ack)
+		}
+	}
+}
+
+func TestPortForwardBlocksNonLoopbackAndMetadataHosts(t *testing.T) {
+	blockedHosts := []string{
+		"169.254.169.254",
+		"fe80::1",
+		"0.0.0.0",
+		"::",
+		"224.0.0.1",
+		"255.255.255.255",
+		"10.0.0.1",
+		"192.168.1.1",
+		"example.com",
+	}
+	for _, h := range blockedHosts {
+		cap := &captureSender{}
+		inbound := make(chan streamproto.StreamData)
+		err := HandleStreamOpen(context.Background(),
+			streamproto.StreamOpen{StreamID: "s-host", RemoteHost: h, RemotePort: 80},
+			nil, inbound, cap.send)
+		if err != nil {
+			t.Fatalf("host=%s HandleStreamOpen err: %v", h, err)
+		}
+		f, ok := cap.firstOfType(proto.FrameTypeStreamAck)
+		if !ok {
+			t.Fatalf("host=%s expected StreamAck", h)
+		}
+		ack, _ := streamproto.DecodeStreamAck(f.Payload)
+		if ack.Ok || ack.Err != "host_forbidden" {
+			t.Errorf("host=%s got ack=%+v, want Ok=false Err=host_forbidden", h, ack)
+		}
+	}
+}
+
+func TestPortForwardPropagatesSenderError(t *testing.T) {
+	addr := startEchoServer(t)
+	inbound := make(chan streamproto.StreamData, 4)
+	wantErr := errors.New("wss write broken")
+
+	var mu sync.Mutex
+	var seenAck bool
+	failingSender := func(f proto.Frame) error {
+		mu.Lock()
+		defer mu.Unlock()
+		if f.Type == proto.FrameTypeStreamAck {
+			seenAck = true
+			return nil
+		}
+		if f.Type == proto.FrameTypeStreamData {
+			return wantErr
+		}
+		return nil
+	}
+
+	inbound <- streamproto.StreamData{StreamID: "s-err", Data: []byte("trigger")}
+	err := HandleStreamOpen(context.Background(),
+		streamproto.StreamOpen{StreamID: "s-err", RemoteHost: "127.0.0.1", RemotePort: addr.Port},
+		nil, inbound, failingSender)
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("expected sender error %v to propagate, got %v (seenAck=%v)", wantErr, err, seenAck)
 	}
 }
 
