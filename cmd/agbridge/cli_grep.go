@@ -2,25 +2,22 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"sort"
 
 	"github.com/spf13/cobra"
 
 	"github.com/pw0rld/agbridge/internal/cliclient"
-	"github.com/pw0rld/agbridge/internal/searchproto"
 )
 
-// newGrepCmd searches file contents on the daemon via SearchHandler.
-// Default behaviour treats <pattern> as a regex; pass --literal (or
-// rely on the daemon's "regex" flag downstream) for fixed-string mode
-// — kept implicit here because v0.0.2 sticks to the existing tool
-// contract (regex=true by default). Path defaults to "." when omitted
-// so the table form matches conventional grep usage.
+// newGrepCmd searches file contents on the daemon via Client.Search.
+// Default behaviour treats <pattern> as an RE2 regular expression; pass
+// --literal (-F) for fixed-string literal matching. Path defaults to "."
+// when omitted so invocations match conventional grep usage.
 func newGrepCmd() *cobra.Command {
 	var glob string
 	var ignoreCase bool
+	var literal bool
 	var maxResults int
 	cmd := &cobra.Command{
 		Use:   "grep <pattern> [<path>]",
@@ -41,6 +38,7 @@ func newGrepCmd() *cobra.Command {
 	}
 	cmd.Flags().StringVar(&glob, "glob", "", "optional **/*.go style file filter")
 	cmd.Flags().BoolVar(&ignoreCase, "ignore-case", false, "case-insensitive match")
+	cmd.Flags().BoolVarP(&literal, "literal", "F", false, "treat pattern as a literal string instead of a regular expression")
 	cmd.Flags().IntVar(&maxResults, "max-results", 0, "cap total matches returned (0 = daemon default)")
 	return cmd
 }
@@ -51,50 +49,39 @@ func runGrep(cmd *cobra.Command, pattern, path, glob string, ignoreCase bool, ma
 	ctx, cancel := context.WithTimeout(cmd.Context(), g.timeout)
 	defer cancel()
 
+	literal, _ := cmd.Flags().GetBool("literal")
+
 	resolved, err := resolveArg(ctx, opts, path)
 	if err != nil {
 		return err
 	}
 	path = resolved
 
-	res, err := cliclient.Invoke(ctx, opts, func(ctx context.Context, c *cliclient.Client) (any, error) {
-		argsMap := map[string]any{
-			"pattern":          pattern,
-			"path":             path,
-			"case_insensitive": ignoreCase,
-		}
-		if glob != "" {
-			argsMap["glob"] = glob
-		}
-		if maxResults > 0 {
-			argsMap["max_results"] = maxResults
-		}
-		argsJSON, _ := json.Marshal(argsMap)
-		return c.Router().SearchHandler(ctx, argsJSON)
+	res, err := cliclient.Invoke(ctx, opts, func(ctx context.Context, c *cliclient.Client) (cliclient.SearchResult, error) {
+		return c.Search(ctx, cliclient.SearchRequest{
+			Pattern:         pattern,
+			Path:            path,
+			Regex:           !literal,
+			Glob:            glob,
+			CaseInsensitive: ignoreCase,
+			MaxResults:      maxResults,
+		})
 	})
 	if err != nil {
 		return callError(err, true)
 	}
-	rmap, ok := res.(map[string]any)
-	if !ok {
-		return cliError("protocol_error", fmt.Sprintf("unexpected handler shape: %T", res), false)
-	}
-	if isErr, _ := rmap["isError"].(bool); isErr {
-		return toolResultError(rmap, true)
-	}
 
-	matches, meta := extractGrepResults(rmap)
-
+	matches := res.Results
 	if g.json {
-		out := map[string]any{
-			"pattern": pattern,
-			"path":    path,
-			"results": matches,
-		}
-		for k, v := range meta {
-			out[k] = v
-		}
-		printJSON(cmd.OutOrStdout(), out)
+		printJSON(cmd.OutOrStdout(), map[string]any{
+			"pattern":              pattern,
+			"path":                 path,
+			"results":              matches,
+			"truncated":            res.Truncated,
+			"total_matched":        res.TotalMatched,
+			"total_files_searched": res.TotalFilesSearched,
+			"duration_ms":          res.DurationMs,
+		})
 		return nil
 	}
 
@@ -113,57 +100,10 @@ func runGrep(cmd *cobra.Command, pattern, path, glob string, ignoreCase bool, ma
 		fmt.Fprintf(cmd.OutOrStdout(), "%s:%d:%d: %s\n", m.File, m.Line, m.Column, m.Snippet)
 	}
 	if len(matches) == 0 {
-		if files, ok := meta["total_files_searched"].(int); ok {
-			fmt.Fprintf(cmd.OutOrStdout(), "(no matches in %d files)\n", files)
-		} else {
-			fmt.Fprintln(cmd.OutOrStdout(), "(no matches)")
-		}
+		fmt.Fprintf(cmd.OutOrStdout(), "(no matches in %d files)\n", res.TotalFilesSearched)
 	}
-	if truncated, _ := meta["truncated"].(bool); truncated {
-		total, _ := meta["total_matched"].(int)
-		fmt.Fprintf(cmd.OutOrStdout(), "--- showing %d of %d matches (truncated) ---\n", len(matches), total)
+	if res.Truncated {
+		fmt.Fprintf(cmd.OutOrStdout(), "--- showing %d of %d matches (truncated) ---\n", len(matches), res.TotalMatched)
 	}
 	return nil
-}
-
-// extractGrepResults pulls the typed []SearchMatch + meta scalars out
-// of the handler envelope. SearchHandler stores the slice directly
-// alongside truncated / total counters under _meta.
-func extractGrepResults(res map[string]any) ([]searchproto.SearchMatch, map[string]any) {
-	meta, ok := res["_meta"].(map[string]any)
-	if !ok {
-		return nil, nil
-	}
-	out := map[string]any{
-		"truncated":            meta["truncated"],
-		"total_matched":        meta["total_matched"],
-		"total_files_searched": meta["total_files_searched"],
-		"duration_ms":          meta["duration_ms"],
-	}
-	switch v := meta["results"].(type) {
-	case []searchproto.SearchMatch:
-		return v, out
-	case []any:
-		// Defensive: handlers usually store the typed slice, but if a
-		// future change marshals through JSON we still cope.
-		var ms []searchproto.SearchMatch
-		for _, e := range v {
-			m, ok := e.(map[string]any)
-			if !ok {
-				continue
-			}
-			var sm searchproto.SearchMatch
-			sm.File, _ = m["file"].(string)
-			sm.Snippet, _ = m["snippet"].(string)
-			if l, ok := m["line"].(float64); ok {
-				sm.Line = int(l)
-			}
-			if c, ok := m["column"].(float64); ok {
-				sm.Column = int(c)
-			}
-			ms = append(ms, sm)
-		}
-		return ms, out
-	}
-	return nil, out
 }

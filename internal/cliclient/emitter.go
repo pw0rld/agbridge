@@ -2,15 +2,8 @@ package cliclient
 
 import "context"
 
-// ProgressEmitter writes one progress event. Total is optional (use nil
-// when the work has no known upper bound — e.g. exec output streaming).
-// Message is shown to the user; keep it short.
-//
-// In v0.0.2 the CLI client never installs a real emitter, so calling the
-// returned function from EmitterFromContext is a no-op by default.
-// Handler code can call emit() unconditionally; the noop hot path is one
-// indirect-call cheap. A future caller (e.g. an in-process daemon mode)
-// can install an emitter via WithEmitter to receive progress events.
+// ProgressEmitter reports incremental transfer/execution progress. Total is
+// optional (nil when the work has no known upper bound).
 type ProgressEmitter func(progress float64, total *float64, message string)
 
 type progressEmitterKey struct{}
@@ -24,8 +17,8 @@ func EmitterFromContext(ctx context.Context) ProgressEmitter {
 	return func(_ float64, _ *float64, _ string) {}
 }
 
-// WithEmitter installs e as the progress emitter for ctx. Currently
-// unused by the CLI itself; reserved for future progress-aware callers.
+// WithEmitter installs e as the progress emitter on ctx (used by CLI
+// commands such as `get --progress` and `put --progress`).
 func WithEmitter(ctx context.Context, e ProgressEmitter) context.Context {
 	return context.WithValue(ctx, progressEmitterKey{}, e)
 }

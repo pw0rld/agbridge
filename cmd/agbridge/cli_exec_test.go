@@ -13,10 +13,6 @@ import (
 	"github.com/pw0rld/agbridge/internal/tools"
 )
 
-// TestExecLiveAgainstFixture exercises the full ExecHandler round-trip
-// against the in-process fake daemon, mirroring the bellwether
-// TestCLIInvokeExecAgainstFixture but driving runExec() so the cobra
-// flag plumbing is also covered.
 func TestExecLiveAgainstFixture(t *testing.T) {
 	tmpDir := t.TempDir()
 	env := setupPhase4(t, &config.DaemonConfig{
@@ -24,8 +20,9 @@ func TestExecLiveAgainstFixture(t *testing.T) {
 		EnvAllowlist: []string{"PATH"},
 	})
 	opts := env.newCLIOpts()
+	prev := g
 	g.timeout = 5 * time.Second
-	defer func() { g.timeout = 0 }()
+	defer func() { g = prev }()
 
 	var stdoutBuf, stderrBuf bytes.Buffer
 	cmd := newExecCmd()
@@ -41,9 +38,6 @@ func TestExecLiveAgainstFixture(t *testing.T) {
 	}
 }
 
-// TestExecJSONShape verifies the --json envelope: stdout, stderr,
-// exitcode, duration_ms, _schema. Locks down the shape so AI callers
-// can parse it without sniffing for absent fields.
 func TestExecJSONShape(t *testing.T) {
 	tmpDir := t.TempDir()
 	env := setupPhase4(t, &config.DaemonConfig{
@@ -51,12 +45,10 @@ func TestExecJSONShape(t *testing.T) {
 		EnvAllowlist: []string{"PATH"},
 	})
 	opts := env.newCLIOpts()
+	prev := g
 	g.timeout = 5 * time.Second
 	g.json = true
-	defer func() {
-		g.timeout = 0
-		g.json = false
-	}()
+	defer func() { g = prev }()
 
 	var stdoutBuf, stderrBuf bytes.Buffer
 	cmd := newExecCmd()
@@ -71,17 +63,10 @@ func TestExecJSONShape(t *testing.T) {
 	if err := json.Unmarshal(stdoutBuf.Bytes(), &got); err != nil {
 		t.Fatalf("json: %v: %s", err, stdoutBuf.String())
 	}
-	if _, ok := got["stdout"]; !ok {
-		t.Errorf("missing stdout in JSON: %v", got)
-	}
-	if _, ok := got["stderr"]; !ok {
-		t.Errorf("missing stderr in JSON: %v", got)
-	}
-	if _, ok := got["exitcode"]; !ok {
-		t.Errorf("missing exitcode in JSON: %v", got)
-	}
-	if _, ok := got["duration_ms"]; !ok {
-		t.Errorf("missing duration_ms in JSON: %v", got)
+	for _, k := range []string{"_schema", "stdout", "stderr", "exitcode", "duration_ms"} {
+		if _, ok := got[k]; !ok {
+			t.Errorf("missing %s in JSON: %v", k, got)
+		}
 	}
 	if v, _ := got["exitcode"].(float64); v != 0 {
 		t.Errorf("exitcode: got %v want 0", v)
@@ -91,9 +76,6 @@ func TestExecJSONShape(t *testing.T) {
 	}
 }
 
-// TestExecDefaultsCwdToWorkingDir verifies that omitting --cwd falls
-// back to the CLI's bootstrapped working directory instead of leaving
-// cwd empty on the wire.
 func TestExecDefaultsCwdToWorkingDir(t *testing.T) {
 	tmpDir := t.TempDir()
 	env := setupPhase4(t, &config.DaemonConfig{
@@ -102,11 +84,11 @@ func TestExecDefaultsCwdToWorkingDir(t *testing.T) {
 		DefaultWorkingDir: tmpDir,
 	})
 	dir := writeFixtureState(t, env)
+	prev := g
 	g.stateDir = dir
-	defer func() { g.stateDir = "" }()
-	opts := env.newCLIOpts()
 	g.timeout = 5 * time.Second
-	defer func() { g.timeout = 0 }()
+	defer func() { g = prev }()
+	opts := env.newCLIOpts()
 
 	var stdoutBuf, stderrBuf bytes.Buffer
 	cmd := newExecCmd()
@@ -122,13 +104,8 @@ func TestExecDefaultsCwdToWorkingDir(t *testing.T) {
 	}
 }
 
-// TestSplitExecArgsRequiresCommand asserts the helper rejects empty
-// remote-cmd input. The cobra MinimumNArgs(1) check fires for the
-// fully-empty case, but splitExecArgs guards the
-// `agbridge exec --` (dash present, no trailing args) corner.
 func TestSplitExecArgsRequiresCommand(t *testing.T) {
 	cmd := newExecCmd()
-	// Simulate `agbridge exec --` by running ParseFlags with bare `--`.
 	if err := cmd.ParseFlags([]string{"--"}); err != nil {
 		t.Fatalf("ParseFlags: %v", err)
 	}
@@ -137,8 +114,6 @@ func TestSplitExecArgsRequiresCommand(t *testing.T) {
 	}
 }
 
-// TestParseEnvPairs locks down the KEY=VALUE parsing rules: empty
-// value is OK, bare KEY is rejected.
 func TestParseEnvPairs(t *testing.T) {
 	out, err := parseEnvPairs([]string{"FOO=bar", "EMPTY="})
 	if err != nil {
@@ -156,6 +131,9 @@ func TestParseEnvPairs(t *testing.T) {
 }
 
 func TestExecTimeoutIncludesConnectionBudget(t *testing.T) {
+	prev := g
+	defer func() { g = prev }()
+
 	cmd := newRootCmd()
 	execCmd, _, err := cmd.Find([]string{"exec"})
 	if err != nil {
@@ -164,7 +142,6 @@ func TestExecTimeoutIncludesConnectionBudget(t *testing.T) {
 	if got := execCallTimeout(execCmd, 120000); got <= 120*time.Second {
 		t.Fatalf("default total timeout = %v; must exceed remote timeout", got)
 	}
-	// An explicit value equal to the root default still takes precedence.
 	if err := execCmd.ParseFlags([]string{"--timeout=60s"}); err != nil {
 		t.Fatal(err)
 	}
@@ -188,7 +165,6 @@ func TestExecReportsTruncatedOutputAndExitCode(t *testing.T) {
 	cmd.SetOut(&out)
 	cmd.SetContext(env.ctx)
 	dir := t.TempDir()
-	// Two MiB of ASCII output exceed the one MiB daemon-side stream cap.
 	args := []string{"/bin/sh", "-c", "head -c 2097152 /dev/zero | tr '\\000' x; exit 7"}
 	if err := runExec(cmd, args, dir, nil, 5000, env.newCLIOpts()); err != nil {
 		t.Fatal(err)
@@ -203,5 +179,59 @@ func TestExecReportsTruncatedOutputAndExitCode(t *testing.T) {
 	}
 	if len(result.Stdout) != tools.MaxBytesPerStream || result.ExitCode != 7 || !result.Truncated {
 		t.Fatalf("received %d bytes, exit code %d, truncated %v", len(result.Stdout), result.ExitCode, result.Truncated)
+	}
+}
+
+// TestExecSurfacesDroppedEnvInHumanAndJSON verifies F-6: non-allowlisted --env
+// keys emit a clear warning on stderr in human mode and appear under
+// "dropped_env" in --json output.
+func TestExecSurfacesDroppedEnvInHumanAndJSON(t *testing.T) {
+	tmpDir := t.TempDir()
+	env := setupPhase4(t, &config.DaemonConfig{
+		ExecEnabled:  true,
+		EnvAllowlist: []string{"PATH", "LANG"},
+	})
+	opts := env.newCLIOpts()
+	prev := g
+	defer func() { g = prev }()
+
+	envVars := map[string]string{
+		"LANG":       "C",
+		"SECRET_VAR": "should-be-dropped",
+	}
+
+	// Human mode
+	g.timeout = 5 * time.Second
+	g.json = false
+	var hOut, hErr bytes.Buffer
+	cmd1 := newExecCmd()
+	cmd1.SetOut(&hOut)
+	cmd1.SetErr(&hErr)
+	cmd1.SetContext(env.ctx)
+	if err := runExec(cmd1, []string{"/bin/echo", "done"}, tmpDir, envVars, 5000, opts); err != nil {
+		t.Fatalf("exec human: %v", err)
+	}
+	if !strings.Contains(hErr.String(), "SECRET_VAR") || !strings.Contains(hErr.String(), "warning") {
+		t.Fatalf("expected dropped_env warning on stderr, got: %q", hErr.String())
+	}
+
+	// JSON mode
+	g.json = true
+	var jOut, jErr bytes.Buffer
+	cmd2 := newExecCmd()
+	cmd2.SetOut(&jOut)
+	cmd2.SetErr(&jErr)
+	cmd2.SetContext(env.ctx)
+	if err := runExec(cmd2, []string{"/bin/echo", "done"}, tmpDir, envVars, 5000, opts); err != nil {
+		t.Fatalf("exec json: %v", err)
+	}
+	var parsed struct {
+		DroppedEnv []string `json:"dropped_env"`
+	}
+	if err := json.Unmarshal(jOut.Bytes(), &parsed); err != nil {
+		t.Fatalf("json decode: %v (%q)", err, jOut.String())
+	}
+	if len(parsed.DroppedEnv) != 1 || parsed.DroppedEnv[0] != "SECRET_VAR" {
+		t.Fatalf("dropped_env = %v, want [SECRET_VAR]", parsed.DroppedEnv)
 	}
 }

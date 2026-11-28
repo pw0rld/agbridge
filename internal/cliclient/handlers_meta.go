@@ -2,7 +2,6 @@ package cliclient
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 
 	"github.com/pw0rld/agbridge/internal/capabilities"
@@ -10,54 +9,41 @@ import (
 	"github.com/pw0rld/agbridge/internal/proto"
 )
 
-// CapabilitiesHandler sends a FrameTypeCapabilitiesRequest to the daemon
-// and returns the daemon's policy snapshot. The JSON payload is exposed
-// verbatim under `_meta.capabilities` so AI agents can parse it, plus a
-// human-readable text body.
-func (r *Router) CapabilitiesHandler(ctx context.Context, _ json.RawMessage) (any, error) {
+// Capabilities sends a FrameTypeCapabilitiesRequest to the daemon and returns
+// its typed policy snapshot, guaranteeing non-nil slice fields.
+func (r *Router) Capabilities(ctx context.Context) (capabilities.Capabilities, error) {
 	reqID := newReqID()
 	ch := r.registerCall(reqID)
 	defer r.unregisterCall(reqID)
 
 	if err := r.sendInner(ctx, proto.Frame{Type: proto.FrameTypeCapabilitiesRequest, ReqID: reqID}); err != nil {
-		return mcpErrorResult(networkError(err)), nil
+		return capabilities.Capabilities{}, networkError(err)
 	}
 
 	select {
 	case <-ctx.Done():
-		return mcpErrorResult(requestContextError(ctx)), nil
+		return capabilities.Capabilities{}, requestContextError(ctx)
 	case f, ok := <-ch:
 		if !ok {
-			return mcpErrorResult(r.closedCallError()), nil
+			return capabilities.Capabilities{}, r.closedCallError()
 		}
 		switch f.Type {
 		case proto.FrameTypeCapabilitiesResponse:
 			caps, err := capabilities.Decode(f.Payload)
 			if err != nil {
-				return mcpErrorResult(errcode.New("bad_payload", err.Error())), nil
+				return capabilities.Capabilities{}, errcode.New("bad_payload", err.Error())
 			}
-			return map[string]any{
-				"content": []any{map[string]any{"type": "text", "text": renderCapabilities(caps)}},
-				"_meta":   map[string]any{"capabilities": caps},
-			}, nil
+			if caps.EnvAllowlist == nil {
+				caps.EnvAllowlist = []string{}
+			}
+			if caps.ForbiddenPorts == nil {
+				caps.ForbiddenPorts = []int{}
+			}
+			return caps, nil
 		case proto.FrameTypeError:
-			code, detail := errcode.DecodeFramePayload(f.Payload)
-			msg := "capabilities: " + code
-			if detail != "" {
-				msg = msg + " (" + detail + ")"
-			}
-			return mcpErrorResult(errcode.New(code, msg)), nil
+			return capabilities.Capabilities{}, toolFrameError("capabilities", f)
+		default:
+			return capabilities.Capabilities{}, errcode.New("protocol_error", fmt.Sprintf("unexpected frame type %d", f.Type))
 		}
-		return mcpErrorResult(errcode.New("protocol_error", fmt.Sprintf("unexpected frame type %d", f.Type))), nil
 	}
-}
-
-func renderCapabilities(c capabilities.Capabilities) string {
-	return fmt.Sprintf(
-		"daemon=%s hostname=%s version=%s\nexec_enabled=%v\ndefault_working_dir=%s\nenv_allowlist=%v\nforbidden_ports=%v\nmax_file_bytes=%d",
-		c.DaemonName, c.DaemonHostname, c.AgbridgeVersion,
-		c.ExecEnabled,
-		c.DefaultWorkingDir,
-		c.EnvAllowlist, c.ForbiddenPorts, c.MaxFileBytes,
-	)
 }

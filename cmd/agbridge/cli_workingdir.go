@@ -2,10 +2,10 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"path"
 
+	"github.com/pw0rld/agbridge/internal/capabilities"
 	"github.com/pw0rld/agbridge/internal/cliclient"
 	"github.com/pw0rld/agbridge/internal/state"
 )
@@ -111,22 +111,11 @@ func validateWorkingDirTarget(st *state.BridgeState, opts cliclient.Options) err
 // fetchDefaultWorkingDir does one capabilities round-trip and returns the
 // daemon's advertised default_working_dir.
 func fetchDefaultWorkingDir(ctx context.Context, opts cliclient.Options) (string, error) {
-	res, err := cliclient.Invoke(ctx, opts, func(ctx context.Context, c *cliclient.Client) (any, error) {
-		return c.Router().CapabilitiesHandler(ctx, json.RawMessage("{}"))
+	caps, err := cliclient.Invoke(ctx, opts, func(ctx context.Context, c *cliclient.Client) (capabilities.Capabilities, error) {
+		return c.Capabilities(ctx)
 	})
 	if err != nil {
 		return "", callError(err, true)
-	}
-	rmap, ok := res.(map[string]any)
-	if !ok {
-		return "", cliError("protocol_error", "capabilities: unexpected response shape", false)
-	}
-	if isErr, _ := rmap["isError"].(bool); isErr {
-		return "", toolResultError(rmap, true)
-	}
-	caps, ok := extractCapabilities(rmap)
-	if !ok {
-		return "", cliError("protocol_error", "capabilities: missing snapshot", false)
 	}
 	return caps.DefaultWorkingDir, nil
 }

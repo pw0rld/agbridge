@@ -60,6 +60,21 @@ func SaveDaemon(path string, s *DaemonState) error {
 	return WithFileLock(path, func() error { return saveJSON(path, s) })
 }
 
+// UpdateDaemon reads and updates the latest persisted DaemonState under a
+// cross-process file lock, writing the result atomically with 0600 perms.
+func UpdateDaemon(path string, update func(*DaemonState) error) error {
+	return WithFileLock(path, func() error {
+		s, err := LoadDaemon(path)
+		if err != nil {
+			return err
+		}
+		if err := update(s); err != nil {
+			return err
+		}
+		return saveJSON(path, s)
+	})
+}
+
 // SaveGateway writes GatewayState atomically with 0600 perms under a file lock.
 func SaveGateway(path string, s *GatewayState) error {
 	return WithFileLock(path, func() error { return saveJSON(path, s) })

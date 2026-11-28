@@ -2,45 +2,50 @@ package cliclient
 
 import (
 	"context"
-	"encoding/base64"
-	"encoding/json"
 	"fmt"
-	"unicode/utf8"
 
 	"github.com/pw0rld/agbridge/internal/errcode"
 	"github.com/pw0rld/agbridge/internal/fileproto"
 	"github.com/pw0rld/agbridge/internal/fsproto"
-
 	"github.com/pw0rld/agbridge/internal/proto"
 )
 
-type readFileArgs struct {
-	Path    string `json:"path"`
-	MaxSize int    `json:"max_size"`
-	Offset  int64  `json:"offset"`
-	Limit   int64  `json:"limit"`
+// ReadFileRequest asks the daemon to read a file (or byte slice of a file).
+type ReadFileRequest struct {
+	Path    string
+	MaxSize int
+	Offset  int64
+	Limit   int64
 }
 
-// ReadFileHandler reads a file from the daemon and returns its content
-// (inline text or base64 fallback) plus size + sha256. 10 MB cap.
-func (r *Router) ReadFileHandler(ctx context.Context, raw json.RawMessage) (any, error) {
-	var args readFileArgs
-	if err := json.Unmarshal(raw, &args); err != nil {
-		return mcpErrorResult(errcode.New("bad_payload", err.Error())), nil
-	}
-	if args.Path == "" {
-		return mcpErrorResult(errcode.New("bad_payload", "path is required")), nil
+// ReadFileResult carries the raw bytes and integrity metadata of a read file.
+type ReadFileResult struct {
+	Data   []byte
+	Size   int64
+	Sha256 string
+}
+
+// ReadFile reads a file from the daemon and returns its raw bytes, size, and SHA-256.
+func (r *Router) ReadFile(ctx context.Context, req ReadFileRequest) (ReadFileResult, error) {
+	if req.Path == "" {
+		return ReadFileResult{}, errcode.New("bad_payload", "path is required")
 	}
 	reqID := newReqID()
-	reqJSON, _ := fileproto.FileReadRequest{
-		Path: args.Path, MaxSize: args.MaxSize, Offset: args.Offset, Limit: args.Limit,
+	reqJSON, err := fileproto.FileReadRequest{
+		Path:    req.Path,
+		MaxSize: req.MaxSize,
+		Offset:  req.Offset,
+		Limit:   req.Limit,
 	}.Encode()
+	if err != nil {
+		return ReadFileResult{}, errcode.New("bad_payload", err.Error())
+	}
 
 	ch := r.registerCall(reqID)
 	defer r.unregisterCall(reqID)
 
 	if err := r.sendInner(ctx, proto.Frame{Type: proto.FrameTypeFileReadRequest, ReqID: reqID, Payload: reqJSON}); err != nil {
-		return mcpErrorResult(networkError(err)), nil
+		return ReadFileResult{}, networkError(err)
 	}
 
 	emit := EmitterFromContext(ctx)
@@ -49,22 +54,21 @@ func (r *Router) ReadFileHandler(ctx context.Context, raw json.RawMessage) (any,
 	for {
 		select {
 		case <-ctx.Done():
-			return mcpErrorResult(requestContextError(ctx)), nil
+			return ReadFileResult{}, requestContextError(ctx)
 		case f, ok := <-ch:
 			if !ok {
-				return mcpErrorResult(r.closedCallError()), nil
+				return ReadFileResult{}, r.closedCallError()
 			}
 			switch f.Type {
 			case proto.FrameTypeFileChunk:
 				c, err := fileproto.DecodeFileChunk(f.Payload)
 				if err != nil {
-					return mcpErrorResult(errcode.New("bad_payload", err.Error())), nil
+					return ReadFileResult{}, errcode.New("bad_payload", err.Error())
 				}
 				if int64(len(content))+int64(len(c.Data)) > maxBufferedOutput {
-					return mcpErrorResult(errcode.New("exceeds_max_size", "file exceeds 10 MB cap")), nil
+					return ReadFileResult{}, errcode.New("exceeds_max_size", "file exceeds 10 MB cap")
 				}
 				content = append(content, c.Data...)
-				// Skip emit for EOF sentinels (Data==nil, Eof==true); only data-bearing chunks advance progress.
 				if len(c.Data) > 0 {
 					bytesReceived += int64(len(c.Data))
 					emit(float64(bytesReceived), nil, "")
@@ -72,111 +76,81 @@ func (r *Router) ReadFileHandler(ctx context.Context, raw json.RawMessage) (any,
 			case proto.FrameTypeFileComplete:
 				c, err := fileproto.DecodeFileComplete(f.Payload)
 				if err != nil {
-					return mcpErrorResult(errcode.New("bad_payload", "read_file: "+err.Error())), nil
+					return ReadFileResult{}, errcode.New("bad_payload", "read_file: "+err.Error())
 				}
-				return buildReadFileResult(content, c), nil
+				if c.Err != "" {
+					msg := "read_file: " + c.Err
+					if c.ErrDetail != "" {
+						msg = msg + " (" + c.ErrDetail + ")"
+					}
+					return ReadFileResult{}, errcode.New(c.Err, msg)
+				}
+				if content == nil {
+					content = []byte{}
+				}
+				return ReadFileResult{
+					Data:   content,
+					Size:   c.Size,
+					Sha256: c.Sha256,
+				}, nil
 			case proto.FrameTypeError:
-				code, detail := errcode.DecodeFramePayload(f.Payload)
-				msg := "read_file: " + code
-				if detail != "" {
-					msg = msg + " (" + detail + ")"
-				}
-				return mcpErrorResult(errcode.New(code, msg)), nil
+				return ReadFileResult{}, toolFrameError("read_file", f)
+			default:
+				return ReadFileResult{}, errcode.New("protocol_error", fmt.Sprintf("unexpected frame %d", f.Type))
 			}
 		}
 	}
 }
 
-func buildReadFileResult(content []byte, c fileproto.FileComplete) any {
-	if c.Err != "" {
-		msg := "read_file: " + c.Err
-		if c.ErrDetail != "" {
-			msg = msg + " (" + c.ErrDetail + ")"
-		}
-		return mcpErrorResult(errcode.New(c.Err, msg))
-	}
-	meta := map[string]any{
-		"size":   c.Size,
-		"sha256": c.Sha256,
-	}
-	var text string
-	if utf8.Valid(content) {
-		text = string(content)
-	} else {
-		// Binary file: emit base64 only when not UTF-8.
-		text = fmt.Sprintf("(binary %d bytes, sha256=%s)", c.Size, c.Sha256)
-		meta["content_b64"] = base64.StdEncoding.EncodeToString(content)
-	}
-	return map[string]any{
-		"content": []any{map[string]any{"type": "text", "text": text}},
-		"_meta":   meta,
-	}
+// WriteFileRequest asks the daemon to atomically write Data to Path.
+type WriteFileRequest struct {
+	Path string
+	Data []byte
+	Mode uint32
 }
 
-type writeFileArgs struct {
-	Path       string  `json:"path"`
-	Content    *string `json:"content"`
-	ContentB64 *string `json:"content_b64"`
-	Mode       uint32  `json:"mode"`
+// WriteFileResult reports the committed size and SHA-256 of a written file.
+type WriteFileResult struct {
+	Size   int64
+	Sha256 string
 }
 
 const writeChunkSize = 64 * 1024
 
-// WriteFileHandler writes a file on the daemon, accepting either raw
-// `content` (recommended for text) or base64-encoded `content_b64`.
-// Exactly one must be set. 10 MB cap.
-func (r *Router) WriteFileHandler(ctx context.Context, raw json.RawMessage) (any, error) {
-	var args writeFileArgs
-	if err := json.Unmarshal(raw, &args); err != nil {
-		return mcpErrorResult(errcode.New("bad_payload", err.Error())), nil
+// WriteFile writes a file on the daemon (up to 10 MiB inline cap).
+func (r *Router) WriteFile(ctx context.Context, req WriteFileRequest) (WriteFileResult, error) {
+	if req.Path == "" {
+		return WriteFileResult{}, errcode.New("bad_payload", "path is required")
 	}
-	if args.Path == "" {
-		return mcpErrorResult(errcode.New("bad_payload", "path is required")), nil
-	}
-	hasContent := args.Content != nil
-	hasB64 := args.ContentB64 != nil
-	if hasContent && hasB64 {
-		return mcpErrorResult(errcode.New("bad_payload", "only one of content / content_b64 may be set")), nil
-	}
-	if !hasContent && !hasB64 {
-		return mcpErrorResult(errcode.New("bad_payload", "content or content_b64 required")), nil
-	}
-	var content []byte
-	if hasContent {
-		content = []byte(*args.Content)
-	} else {
-		var err error
-		content, err = base64.StdEncoding.DecodeString(*args.ContentB64)
-		if err != nil {
-			return mcpErrorResult(errcode.New("bad_payload", "content_b64: "+err.Error())), nil
-		}
-	}
-	if int64(len(content)) > maxBufferedOutput {
-		return mcpErrorResult(errcode.New("exceeds_max_size", "content exceeds 10 MB cap")), nil
+	if int64(len(req.Data)) > maxBufferedOutput {
+		return WriteFileResult{}, errcode.New("exceeds_max_size", "content exceeds 10 MB cap")
 	}
 
 	reqID := newReqID()
 	ch := r.registerCall(reqID)
 	defer r.unregisterCall(reqID)
 
-	reqJSON, _ := fileproto.FileWriteRequest{Path: args.Path, Mode: args.Mode}.Encode()
+	reqJSON, err := fileproto.FileWriteRequest{Path: req.Path, Mode: req.Mode}.Encode()
+	if err != nil {
+		return WriteFileResult{}, errcode.New("bad_payload", err.Error())
+	}
 	if err := r.sendInner(ctx, proto.Frame{Type: proto.FrameTypeFileWriteRequest, ReqID: reqID, Payload: reqJSON}); err != nil {
-		return mcpErrorResult(networkError(err)), nil
+		return WriteFileResult{}, networkError(err)
 	}
 
-	if len(content) == 0 {
+	if len(req.Data) == 0 {
 		if err := r.sendFileChunk(ctx, reqID, fileproto.FileChunk{Eof: true}); err != nil {
-			return mcpErrorResult(networkError(err)), nil
+			return WriteFileResult{}, networkError(err)
 		}
 	} else {
-		for off := 0; off < len(content); off += writeChunkSize {
+		for off := 0; off < len(req.Data); off += writeChunkSize {
 			end := off + writeChunkSize
-			if end > len(content) {
-				end = len(content)
+			if end > len(req.Data) {
+				end = len(req.Data)
 			}
-			chunk := fileproto.FileChunk{Data: content[off:end], Eof: end == len(content)}
+			chunk := fileproto.FileChunk{Data: req.Data[off:end], Eof: end == len(req.Data)}
 			if err := r.sendFileChunk(ctx, reqID, chunk); err != nil {
-				return mcpErrorResult(networkError(err)), nil
+				return WriteFileResult{}, networkError(err)
 			}
 		}
 	}
@@ -184,186 +158,177 @@ func (r *Router) WriteFileHandler(ctx context.Context, raw json.RawMessage) (any
 	for {
 		select {
 		case <-ctx.Done():
-			return mcpErrorResult(requestContextError(ctx)), nil
+			return WriteFileResult{}, requestContextError(ctx)
 		case f, ok := <-ch:
 			if !ok {
-				return mcpErrorResult(r.closedCallError()), nil
+				return WriteFileResult{}, r.closedCallError()
 			}
 			switch f.Type {
 			case proto.FrameTypeFileComplete:
 				c, err := fileproto.DecodeFileComplete(f.Payload)
 				if err != nil {
-					return mcpErrorResult(errcode.New("bad_payload", "write_file: "+err.Error())), nil
+					return WriteFileResult{}, errcode.New("bad_payload", "write_file: "+err.Error())
 				}
 				if c.Err != "" {
 					msg := "write_file: " + c.Err
 					if c.ErrDetail != "" {
 						msg = msg + " (" + c.ErrDetail + ")"
 					}
-					return mcpErrorResult(errcode.New(c.Err, msg)), nil
+					return WriteFileResult{}, errcode.New(c.Err, msg)
 				}
-				return map[string]any{
-					"content": []any{map[string]any{"type": "text", "text": fmt.Sprintf("wrote %d bytes (sha256=%s)", c.Size, c.Sha256)}},
-					"_meta": map[string]any{
-						"size":          c.Size,
-						"bytes_written": c.Size,
-						"sha256":        c.Sha256,
-					},
+				return WriteFileResult{
+					Size:   c.Size,
+					Sha256: c.Sha256,
 				}, nil
 			case proto.FrameTypeError:
-				code, detail := errcode.DecodeFramePayload(f.Payload)
-				msg := "write_file: " + code
-				if detail != "" {
-					msg = msg + " (" + detail + ")"
-				}
-				return mcpErrorResult(errcode.New(code, msg)), nil
+				return WriteFileResult{}, toolFrameError("write_file", f)
 			}
 		}
 	}
 }
 
 // sendFileChunk wraps fileproto.FileChunk into a Route FrameTypeFileChunk
-// frame and ships it via sendInner. Used by write_file and upload.
+// frame and ships it via sendInner. Used by WriteFile and Upload.
 func (r *Router) sendFileChunk(ctx context.Context, reqID string, c fileproto.FileChunk) error {
-	payload, _ := c.Encode()
+	payload, err := c.Encode()
+	if err != nil {
+		return err
+	}
 	return r.sendInner(ctx, proto.Frame{Type: proto.FrameTypeFileChunk, ReqID: reqID, Payload: payload})
 }
 
-type editFileArgs struct {
-	Path       string `json:"path"`
-	OldString  string `json:"old_string"`
-	NewString  string `json:"new_string"`
-	ReplaceAll bool   `json:"replace_all,omitempty"`
+// EditFileRequest asks the daemon to replace OldString with NewString in Path.
+type EditFileRequest struct {
+	Path       string
+	OldString  string
+	NewString  string
+	ReplaceAll bool
 }
 
-// EditFileHandler replaces old_string with new_string in the named file
-// atomically. By default old_string must occur exactly once.
-func (r *Router) EditFileHandler(ctx context.Context, raw json.RawMessage) (any, error) {
-	var args editFileArgs
-	if err := json.Unmarshal(raw, &args); err != nil {
-		return mcpErrorResult(errcode.New("bad_payload", err.Error())), nil
+// EditFileResult reports the resulting file size, SHA-256, and backup path.
+type EditFileResult struct {
+	Size       int64
+	Sha256     string
+	BackupPath string
+}
+
+// EditFile replaces OldString with NewString in the named file atomically.
+func (r *Router) EditFile(ctx context.Context, req EditFileRequest) (EditFileResult, error) {
+	if req.Path == "" {
+		return EditFileResult{}, errcode.New("bad_payload", "path is required")
 	}
-	if args.Path == "" {
-		return mcpErrorResult(errcode.New("bad_payload", "path is required")), nil
-	}
-	if args.OldString == "" {
-		return mcpErrorResult(errcode.New("bad_payload", "old_string is required and must not be empty")), nil
+	if req.OldString == "" {
+		return EditFileResult{}, errcode.New("bad_payload", "old_string is required and must not be empty")
 	}
 	reqID := newReqID()
-	reqJSON, _ := fileproto.FileEditRequest{
-		Path: args.Path, OldString: args.OldString, NewString: args.NewString, ReplaceAll: args.ReplaceAll,
+	reqJSON, err := fileproto.FileEditRequest{
+		Path:       req.Path,
+		OldString:  req.OldString,
+		NewString:  req.NewString,
+		ReplaceAll: req.ReplaceAll,
 	}.Encode()
+	if err != nil {
+		return EditFileResult{}, errcode.New("bad_payload", err.Error())
+	}
 
 	ch := r.registerCall(reqID)
 	defer r.unregisterCall(reqID)
 
 	if err := r.sendInner(ctx, proto.Frame{Type: proto.FrameTypeFileEditRequest, ReqID: reqID, Payload: reqJSON}); err != nil {
-		return mcpErrorResult(networkError(err)), nil
+		return EditFileResult{}, networkError(err)
 	}
 
 	select {
 	case <-ctx.Done():
-		return mcpErrorResult(requestContextError(ctx)), nil
+		return EditFileResult{}, requestContextError(ctx)
 	case f, ok := <-ch:
 		if !ok {
-			return mcpErrorResult(r.closedCallError()), nil
+			return EditFileResult{}, r.closedCallError()
 		}
 		switch f.Type {
 		case proto.FrameTypeFileComplete:
 			c, err := fileproto.DecodeFileComplete(f.Payload)
 			if err != nil {
-				return mcpErrorResult(errcode.New("bad_payload", "edit_file: "+err.Error())), nil
+				return EditFileResult{}, errcode.New("bad_payload", "edit_file: "+err.Error())
 			}
 			if c.Err != "" {
 				msg := "edit_file: " + c.Err
 				if c.ErrDetail != "" {
 					msg = msg + " (" + c.ErrDetail + ")"
 				}
-				return mcpErrorResult(errcode.New(c.Err, msg)), nil
+				return EditFileResult{}, errcode.New(c.Err, msg)
 			}
-			text := fmt.Sprintf("edited %d bytes (sha256=%s)", c.Size, c.Sha256)
-			if c.BackupPath != "" {
-				text += "\nbackup: " + c.BackupPath
-			}
-			meta := map[string]any{
-				"size":   c.Size,
-				"sha256": c.Sha256,
-			}
-			if c.BackupPath != "" {
-				meta["backup_path"] = c.BackupPath
-			}
-			return map[string]any{
-				"content": []any{map[string]any{"type": "text", "text": text}},
-				"_meta":   meta,
+			return EditFileResult{
+				Size:       c.Size,
+				Sha256:     c.Sha256,
+				BackupPath: c.BackupPath,
 			}, nil
 		case proto.FrameTypeError:
-			code, detail := errcode.DecodeFramePayload(f.Payload)
-			msg := "edit_file: " + code
-			if detail != "" {
-				msg = msg + " (" + detail + ")"
-			}
-			return mcpErrorResult(errcode.New(code, msg)), nil
+			return EditFileResult{}, toolFrameError("edit_file", f)
+		default:
+			return EditFileResult{}, errcode.New("protocol_error", fmt.Sprintf("unexpected frame %d", f.Type))
 		}
-		return mcpErrorResult(errcode.New("protocol_error", fmt.Sprintf("unexpected frame %d", f.Type))), nil
 	}
 }
 
-type pathOnlyArgs struct {
-	Path string `json:"path"`
+// StatRequest asks for metadata of a single path on the daemon.
+type StatRequest struct {
+	Path           string
+	FollowSymlinks bool
 }
 
-// StatHandler returns metadata for a single path on the daemon.
-func (r *Router) StatHandler(ctx context.Context, raw json.RawMessage) (any, error) {
-	var args pathOnlyArgs
-	if err := json.Unmarshal(raw, &args); err != nil {
-		return mcpErrorResult(errcode.New("bad_payload", err.Error())), nil
-	}
-	if args.Path == "" {
-		return mcpErrorResult(errcode.New("bad_payload", "path is required")), nil
+// StatResult carries the resolved metadata entry for a single path.
+type StatResult struct {
+	Entry fsproto.DirEntry
+}
+
+// Stat returns metadata for a single path on the daemon.
+func (r *Router) Stat(ctx context.Context, req StatRequest) (StatResult, error) {
+	if req.Path == "" {
+		return StatResult{}, errcode.New("bad_payload", "path is required")
 	}
 	reqID := newReqID()
-	reqJSON, _ := fsproto.StatRequest{Path: args.Path}.Encode()
+	reqJSON, err := fsproto.StatRequest{
+		Path:           req.Path,
+		FollowSymlinks: req.FollowSymlinks,
+	}.Encode()
+	if err != nil {
+		return StatResult{}, errcode.New("bad_payload", err.Error())
+	}
 	ch := r.registerCall(reqID)
 	defer r.unregisterCall(reqID)
 
 	if err := r.sendInner(ctx, proto.Frame{Type: proto.FrameTypeStatRequest, ReqID: reqID, Payload: reqJSON}); err != nil {
-		return mcpErrorResult(networkError(err)), nil
+		return StatResult{}, networkError(err)
 	}
 	select {
 	case <-ctx.Done():
-		return mcpErrorResult(requestContextError(ctx)), nil
+		return StatResult{}, requestContextError(ctx)
 	case f, ok := <-ch:
 		if !ok {
-			return mcpErrorResult(r.closedCallError()), nil
+			return StatResult{}, r.closedCallError()
 		}
 		switch f.Type {
 		case proto.FrameTypeStatResponse:
 			resp, err := fsproto.DecodeStatResponse(f.Payload)
 			if err != nil {
-				return mcpErrorResult(errcode.New("bad_payload", "stat: "+err.Error())), nil
+				return StatResult{}, errcode.New("bad_payload", "stat: "+err.Error())
 			}
 			if resp.Err != "" {
 				msg := "stat: " + resp.Err
 				if resp.ErrDetail != "" {
 					msg = msg + " (" + resp.ErrDetail + ")"
 				}
-				return mcpErrorResult(errcode.New(resp.Err, msg)), nil
+				return StatResult{}, errcode.New(resp.Err, msg)
 			}
-			return map[string]any{
-				"content": []any{map[string]any{"type": "text", "text": fmt.Sprintf(
-					"name=%s type=%s size=%d mode=%o mod_time=%d",
-					resp.Entry.Name, resp.Entry.Type, resp.Entry.Size, resp.Entry.Mode, resp.Entry.ModTime,
-				)}},
-				"_meta": map[string]any{"entry": resp.Entry},
-			}, nil
+			if resp.Entry == nil {
+				return StatResult{}, errcode.New("protocol_error", "stat: missing entry")
+			}
+			return StatResult{Entry: *resp.Entry}, nil
 		case proto.FrameTypeError:
-			code, detail := errcode.DecodeFramePayload(f.Payload)
-			msg := "stat: " + code
-			if detail != "" {
-				msg = msg + " (" + detail + ")"
-			}
-			return mcpErrorResult(errcode.New(code, msg)), nil
+			return StatResult{}, toolFrameError("stat", f)
+		default:
+			return StatResult{}, errcode.New("protocol_error", fmt.Sprintf("unexpected frame %d", f.Type))
 		}
-		return mcpErrorResult(errcode.New("protocol_error", fmt.Sprintf("unexpected frame %d", f.Type))), nil
 	}
 }

@@ -6,6 +6,12 @@ import (
 	"github.com/spf13/cobra"
 )
 
+const (
+	groupRemote     = "remote"
+	groupOnboarding = "onboarding"
+	groupServer     = "server"
+)
+
 func main() {
 	root := newRootCmd()
 	if err := executeRoot(root); err != nil {
@@ -15,7 +21,9 @@ func main() {
 
 func executeRoot(root *cobra.Command) error {
 	if err := root.Execute(); err != nil {
-		reportCLIError(root.ErrOrStderr(), err)
+		if !isAlreadyReported(err) {
+			reportCLIError(root.ErrOrStderr(), err)
+		}
 		return err
 	}
 	return nil
@@ -35,6 +43,13 @@ func wrapArgumentErrors(cmd *cobra.Command) {
 	}
 }
 
+func addGroupedCommands(root *cobra.Command, groupID string, cmds ...*cobra.Command) {
+	for _, c := range cmds {
+		c.GroupID = groupID
+		root.AddCommand(c)
+	}
+}
+
 func newRootCmd() *cobra.Command {
 	root := &cobra.Command{
 		Use:           "agbridge",
@@ -48,15 +63,14 @@ func newRootCmd() *cobra.Command {
 	})
 	root.SetVersionTemplate("{{.Version}}\n")
 	registerGlobalFlags(root)
-	root.AddCommand(
-		newGatewayCmd(), newDaemonCmd(),
-		newCertCmd(), newKeygenCmd(),
-		newIssueTokenCmd(), newEnrollCmd(),
-		newConfigCmd(), newLogoutCmd(), newDoctorCmd(),
-		newGatewayListDevicesCmd(), newGatewayRevokeCmd(),
-		// CLI subcommands (v0.0.2)
-		newTargetsCmd(),
-		newAIHelpCmd(),
+
+	root.AddGroup(
+		&cobra.Group{ID: groupRemote, Title: "Remote Operations:"},
+		&cobra.Group{ID: groupOnboarding, Title: "Onboarding & Config:"},
+		&cobra.Group{ID: groupServer, Title: "Gateway & Daemon:"},
+	)
+
+	addGroupedCommands(root, groupRemote,
 		newStatusCmd(),
 		newCapsCmd(),
 		newLsCmd(),
@@ -70,7 +84,25 @@ func newRootCmd() *cobra.Command {
 		newGetCmd(),
 		newCdCmd(),
 		newPwdCmd(),
+		newAIHelpCmd(),
 	)
+	addGroupedCommands(root, groupOnboarding,
+		newEnrollCmd(),
+		newDoctorCmd(),
+		newTargetsCmd(),
+		newConfigCmd(),
+		newLogoutCmd(),
+	)
+	addGroupedCommands(root, groupServer,
+		newGatewayCmd(),
+		newDaemonCmd(),
+		newIssueTokenCmd(),
+		newGatewayListDevicesCmd(),
+		newGatewayRevokeCmd(),
+		newCertCmd(),
+		newKeygenCmd(),
+	)
+
 	wrapArgumentErrors(root)
 	return root
 }

@@ -2,18 +2,16 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"time"
 
 	"github.com/spf13/cobra"
 
 	"github.com/pw0rld/agbridge/internal/cliclient"
-	"github.com/pw0rld/agbridge/internal/fsproto"
 )
 
 // newStatCmd returns one-shot metadata for a path on the daemon
-// (StatHandler). Output is type / size / mode / mod_time in the human
+// (Client.Stat). Output is type / size / mode / mod_time in the human
 // table; the JSON shape mirrors fsproto.DirEntry plus the original path.
 func newStatCmd() *cobra.Command {
 	return &cobra.Command{
@@ -41,25 +39,13 @@ func runStat(cmd *cobra.Command, path string, opts cliclient.Options) error {
 	}
 	path = resolved
 
-	res, err := cliclient.Invoke(ctx, opts, func(ctx context.Context, c *cliclient.Client) (any, error) {
-		argsJSON, _ := json.Marshal(map[string]any{"path": path})
-		return c.Router().StatHandler(ctx, argsJSON)
+	res, err := cliclient.Invoke(ctx, opts, func(ctx context.Context, c *cliclient.Client) (cliclient.StatResult, error) {
+		return c.Stat(ctx, cliclient.StatRequest{Path: path})
 	})
 	if err != nil {
 		return callError(err, true)
 	}
-	rmap, ok := res.(map[string]any)
-	if !ok {
-		return cliError("protocol_error", fmt.Sprintf("unexpected handler shape: %T", res), false)
-	}
-	if isErr, _ := rmap["isError"].(bool); isErr {
-		return toolResultError(rmap, true)
-	}
-
-	entry, ok := extractStatEntry(rmap)
-	if !ok {
-		return cliError("protocol_error", "stat entry missing from response", false)
-	}
+	entry := res.Entry
 
 	if g.json {
 		printJSON(cmd.OutOrStdout(), map[string]any{
@@ -79,23 +65,4 @@ func runStat(cmd *cobra.Command, path string, opts cliclient.Options) error {
 	fmt.Fprintf(cmd.OutOrStdout(), "mode:     %#o\n", entry.Mode)
 	fmt.Fprintf(cmd.OutOrStdout(), "mod_time: %s\n", modStr)
 	return nil
-}
-
-// extractStatEntry pulls the typed *fsproto.DirEntry from the handler
-// _meta envelope. StatHandler stores the pointer directly.
-func extractStatEntry(res map[string]any) (fsproto.DirEntry, bool) {
-	meta, ok := res["_meta"].(map[string]any)
-	if !ok {
-		return fsproto.DirEntry{}, false
-	}
-	switch e := meta["entry"].(type) {
-	case *fsproto.DirEntry:
-		if e == nil {
-			return fsproto.DirEntry{}, false
-		}
-		return *e, true
-	case fsproto.DirEntry:
-		return e, true
-	}
-	return fsproto.DirEntry{}, false
 }

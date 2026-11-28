@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"path"
@@ -22,14 +21,9 @@ type lsWalk struct {
 	Entries []fsproto.DirEntry `json:"entries"`
 }
 
-// newLsCmd lists a directory on the daemon via ListDirectoryHandler.
+// newLsCmd lists a directory on the daemon via Client.ListDir.
 // Non-recursive by default. --recursive expands children client-side via
 // repeated round-trips; --depth caps that walk (0 = unlimited).
-//
-// Recursion lives in the CLI rather than the daemon protocol because
-// ListDirRequest is intentionally single-level: keeping the daemon dumb
-// avoids a second permission surface and lets the AI control depth from
-// the same place it controls the entry point.
 func newLsCmd() *cobra.Command {
 	var recursive bool
 	var depth int
@@ -66,30 +60,18 @@ func runLs(cmd *cobra.Command, root string, recursive bool, depth int, opts clic
 	}
 	root = resolved
 
-	var walks []lsWalk
-	res, err := cliclient.Invoke(ctx, opts, func(ctx context.Context, c *cliclient.Client) (any, error) {
+	walks, err := cliclient.Invoke(ctx, opts, func(ctx context.Context, c *cliclient.Client) ([]lsWalk, error) {
+		var collected []lsWalk
 		queue := []string{root}
 		seenDepth := map[string]int{root: 0}
 		for len(queue) > 0 {
 			cur := queue[0]
 			queue = queue[1:]
-			argsJSON, _ := json.Marshal(map[string]any{"path": cur})
-			r, err := c.Router().ListDirectoryHandler(ctx, argsJSON)
+			res, err := c.ListDir(ctx, cliclient.ListDirRequest{Path: cur})
 			if err != nil {
 				return nil, err
 			}
-			rmap, ok := r.(map[string]any)
-			if !ok {
-				return nil, cliError("protocol_error", fmt.Sprintf("ls: unexpected handler shape: %T", r), false)
-			}
-			if isErr, _ := rmap["isError"].(bool); isErr {
-				// Surface the first failing leaf and stop; partial results
-				// would muddle the error contract.
-				return rmap, nil
-			}
-			meta, _ := rmap["_meta"].(map[string]any)
-			entries, _ := meta["entries"].([]fsproto.DirEntry)
-			walks = append(walks, lsWalk{Path: cur, Entries: entries})
+			collected = append(collected, lsWalk{Path: cur, Entries: res.Entries})
 			if !recursive {
 				continue
 			}
@@ -97,7 +79,7 @@ func runLs(cmd *cobra.Command, root string, recursive bool, depth int, opts clic
 			if depth > 0 && curDepth >= depth {
 				continue
 			}
-			for _, e := range entries {
+			for _, e := range res.Entries {
 				if e.Type != "dir" {
 					continue
 				}
@@ -109,13 +91,10 @@ func runLs(cmd *cobra.Command, root string, recursive bool, depth int, opts clic
 				queue = append(queue, sub)
 			}
 		}
-		return nil, nil
+		return collected, nil
 	})
 	if err != nil {
 		return callError(err, true)
-	}
-	if errMap, ok := res.(map[string]any); ok && errMap != nil {
-		return toolResultError(errMap, true)
 	}
 
 	if g.json {

@@ -26,8 +26,9 @@ func TestTargetsLists(t *testing.T) {
 	if err := state.SaveBridge(filepath.Join(dir, "state.json"), st); err != nil {
 		t.Fatal(err)
 	}
+	prev := g
 	g.stateDir = dir
-	defer func() { g.stateDir = "" }()
+	defer func() { g = prev }()
 
 	var out bytes.Buffer
 	cmd := newTargetsCmd()
@@ -54,9 +55,10 @@ func TestTargetsJSON(t *testing.T) {
 		},
 	}
 	_ = state.SaveBridge(filepath.Join(dir, "state.json"), st)
+	prev := g
 	g.stateDir = dir
 	g.json = true
-	defer func() { g.stateDir = ""; g.json = false }()
+	defer func() { g = prev }()
 
 	var out bytes.Buffer
 	cmd := newTargetsCmd()

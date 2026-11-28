@@ -17,8 +17,8 @@ func TestResolveRemotePath(t *testing.T) {
 		{"src", "/home/ubuntu/src"},
 		{"src/main.go", "/home/ubuntu/src/main.go"},
 		{"./a/./b", "/home/ubuntu/a/b"},
-		{"../etc/hosts", "/home/etc/hosts"}, // .. allowed, no fence
-		{"/etc/passwd", "/etc/passwd"},      // absolute passthrough
+		{"../etc/hosts", "/home/etc/hosts"},
+		{"/etc/passwd", "/etc/passwd"},
 		{"/a/../b", "/b"},
 	}
 	for _, c := range cases {
@@ -37,8 +37,9 @@ func TestWorkingDirTargetIsolationAndLegacyMigration(t *testing.T) {
 	if err := state.SaveBridge(path, st); err != nil {
 		t.Fatal(err)
 	}
+	prev := g
 	g.stateDir = filepath.Dir(path)
-	t.Cleanup(func() { g.stateDir = "" })
+	t.Cleanup(func() { g = prev })
 
 	lab := cliclient.Options{Target: "lab"}
 	other := cliclient.Options{Target: "other"}

@@ -3,17 +3,17 @@ package main
 import (
 	"context"
 	"encoding/base64"
-	"encoding/json"
-	"fmt"
+	"unicode/utf8"
 
 	"github.com/spf13/cobra"
 
 	"github.com/pw0rld/agbridge/internal/cliclient"
 )
 
-// newCatCmd reads a file on the daemon via ReadFileHandler and writes
+// newCatCmd reads a file on the daemon via Client.ReadFile and writes
 // its bytes to stdout. Mirrors `cat`. JSON mode emits the structured
-// {path, content, sha256, size} envelope instead.
+// {path, content, sha256, size} envelope for valid UTF-8 text or
+// {path, binary, encoding, content_b64, sha256, size} for binary data.
 func newCatCmd() *cobra.Command {
 	var offset int64
 	var limit int64
@@ -46,67 +46,39 @@ func runCat(cmd *cobra.Command, path string, offset, limit int64, opts cliclient
 	}
 	path = resolved
 
-	res, err := cliclient.Invoke(ctx, opts, func(ctx context.Context, c *cliclient.Client) (any, error) {
-		argsJSON, _ := json.Marshal(map[string]any{
-			"path":   path,
-			"offset": offset,
-			"limit":  limit,
+	res, err := cliclient.Invoke(ctx, opts, func(ctx context.Context, c *cliclient.Client) (cliclient.ReadFileResult, error) {
+		return c.ReadFile(ctx, cliclient.ReadFileRequest{
+			Path:   path,
+			Offset: offset,
+			Limit:  limit,
 		})
-		return c.Router().ReadFileHandler(ctx, argsJSON)
 	})
 	if err != nil {
 		return callError(err, true)
 	}
-	rmap, ok := res.(map[string]any)
-	if !ok {
-		return cliError("protocol_error", fmt.Sprintf("unexpected handler shape: %T", res), false)
-	}
-	if isErr, _ := rmap["isError"].(bool); isErr {
-		return toolResultError(rmap, true)
-	}
-
-	// Extract content. Handler returns text in content[0].text when the
-	// file is UTF-8, and _meta.content_b64 (with a placeholder text)
-	// when the file is binary. See buildReadFileResult in
-	// internal/cliclient/handlers_file.go.
-	meta, _ := rmap["_meta"].(map[string]any)
-	var size int64
-	if s, ok := meta["size"].(int64); ok {
-		size = s
-	} else if s, ok := meta["size"].(float64); ok {
-		size = int64(s)
-	}
-	sha, _ := meta["sha256"].(string)
-
-	var data []byte
-	if b64Str, ok := meta["content_b64"].(string); ok && b64Str != "" {
-		decoded, dErr := base64.StdEncoding.DecodeString(b64Str)
-		if dErr != nil {
-			return cliError("bad_payload", "decode content_b64: "+dErr.Error(), false)
-		}
-		data = decoded
-	} else {
-		// UTF-8 path: handler embedded raw file text in content[0].text.
-		if cs, ok := rmap["content"].([]any); ok && len(cs) > 0 {
-			if m, ok := cs[0].(map[string]any); ok {
-				if s, ok := m["text"].(string); ok {
-					data = []byte(s)
-				}
-			}
-		}
-	}
 
 	if g.json {
-		printJSON(cmd.OutOrStdout(), map[string]any{
-			"path":    path,
-			"size":    size,
-			"sha256":  sha,
-			"content": string(data),
-		})
+		if utf8.Valid(res.Data) {
+			printJSON(cmd.OutOrStdout(), map[string]any{
+				"path":    path,
+				"size":    res.Size,
+				"sha256":  res.Sha256,
+				"content": string(res.Data),
+			})
+		} else {
+			printJSON(cmd.OutOrStdout(), map[string]any{
+				"path":        path,
+				"size":        res.Size,
+				"sha256":      res.Sha256,
+				"binary":      true,
+				"encoding":    "base64",
+				"content_b64": base64.StdEncoding.EncodeToString(res.Data),
+			})
+		}
 		return nil
 	}
 	// Default: raw bytes. No trailing newline injected — `cat` semantics.
-	if _, err := cmd.OutOrStdout().Write(data); err != nil {
+	if _, err := cmd.OutOrStdout().Write(res.Data); err != nil {
 		return err
 	}
 	return nil

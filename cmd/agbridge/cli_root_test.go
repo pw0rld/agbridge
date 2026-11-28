@@ -10,7 +10,10 @@ import (
 	"github.com/pw0rld/agbridge/internal/state"
 )
 
-func TestGlobalFlagsRegistered(t *testing.T) {
+func TestGlobalFlagsAndCommandGroupsRegistered(t *testing.T) {
+	prev := g
+	defer func() { g = prev }()
+
 	root := newRootCmd()
 	var buf bytes.Buffer
 	root.SetOut(&buf)
@@ -18,14 +21,22 @@ func TestGlobalFlagsRegistered(t *testing.T) {
 	root.SetArgs([]string{"--help"})
 	_ = root.Execute()
 	out := buf.String()
-	for _, want := range []string{"--target", "--json", "--state-dir", "--timeout"} {
+	for _, want := range []string{
+		"--target", "--json", "--state-dir", "--timeout",
+		"Remote Operations:",
+		"Onboarding & Config:",
+		"Gateway & Daemon:",
+	} {
 		if !strings.Contains(out, want) {
-			t.Errorf("--help missing flag %q\noutput: %s", want, out)
+			t.Errorf("--help missing %q\noutput: %s", want, out)
 		}
 	}
 }
 
 func TestLoadOptsAppliesTargetOverride(t *testing.T) {
+	prev := g
+	defer func() { g = prev }()
+
 	dir := t.TempDir()
 	st := &state.BridgeState{
 		Version:       state.CurrentVersion,
@@ -68,6 +79,4 @@ func TestLoadOptsAppliesTargetOverride(t *testing.T) {
 	} else if !strings.Contains(err.Error(), "unknown_target") {
 		t.Errorf("unexpected error: %v", err)
 	}
-	g.target = ""
-	g.stateDir = ""
 }

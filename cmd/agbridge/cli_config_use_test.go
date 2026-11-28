@@ -20,8 +20,9 @@ func TestConfigUseSetsDefault(t *testing.T) {
 		},
 	}
 	_ = state.SaveBridge(filepath.Join(dir, "state.json"), st)
+	prev := g
 	g.stateDir = dir
-	defer func() { g.stateDir = "" }()
+	defer func() { g = prev }()
 
 	cmd := newConfigUseCmd()
 	if err := cmd.RunE(cmd, []string{"prod"}); err != nil {
@@ -42,8 +43,9 @@ func TestConfigUseUnknownTarget(t *testing.T) {
 		KnownDaemons:  map[string]state.DaemonRef{"dev1": {DeviceID: "d1", Pubkey: "p1"}},
 	}
 	_ = state.SaveBridge(filepath.Join(dir, "state.json"), st)
+	prev := g
 	g.stateDir = dir
-	defer func() { g.stateDir = "" }()
+	defer func() { g = prev }()
 
 	cmd := newConfigUseCmd()
 	err := cmd.RunE(cmd, []string{"nope"})

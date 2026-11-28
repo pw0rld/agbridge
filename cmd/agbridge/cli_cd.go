@@ -2,13 +2,11 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 
 	"github.com/spf13/cobra"
 
 	"github.com/pw0rld/agbridge/internal/cliclient"
-	"github.com/pw0rld/agbridge/internal/fsproto"
 )
 
 // newPwdCmd prints the CLI's current working directory (bootstrapping it
@@ -45,8 +43,7 @@ func runPwd(cmd *cobra.Command, opts cliclient.Options) error {
 }
 
 // newCdCmd sets the CLI working directory after stat-validating that the
-// target exists on the daemon and is a directory. No fence: absolute and
-// ".." targets are permitted.
+// target exists on the daemon and resolves to a directory.
 func newCdCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "cd <path>",
@@ -84,29 +81,20 @@ func runCd(cmd *cobra.Command, arg string, opts cliclient.Options) error {
 	return nil
 }
 
-// statIsDir stats target on the daemon and returns nil iff it is a directory.
+// statIsDir stats target on the daemon (following symlinks) and returns nil
+// iff it resolves to a directory.
 func statIsDir(ctx context.Context, opts cliclient.Options, target string) error {
-	res, err := cliclient.Invoke(ctx, opts, func(ctx context.Context, c *cliclient.Client) (any, error) {
-		argsJSON, _ := json.Marshal(map[string]any{"path": target})
-		return c.Router().StatHandler(ctx, argsJSON)
+	res, err := cliclient.Invoke(ctx, opts, func(ctx context.Context, c *cliclient.Client) (cliclient.StatResult, error) {
+		return c.Stat(ctx, cliclient.StatRequest{
+			Path:           target,
+			FollowSymlinks: true,
+		})
 	})
 	if err != nil {
 		return callError(err, true)
 	}
-	rmap, ok := res.(map[string]any)
-	if !ok {
-		return cliError("protocol_error", fmt.Sprintf("stat %s: unexpected response shape", target), false)
-	}
-	if isErr, _ := rmap["isError"].(bool); isErr {
-		return toolResultError(rmap, true)
-	}
-	meta, _ := rmap["_meta"].(map[string]any)
-	entry, ok := meta["entry"].(*fsproto.DirEntry)
-	if !ok || entry == nil {
-		return cliError("protocol_error", fmt.Sprintf("stat %s: no entry returned", target), false)
-	}
-	if entry.Type != "dir" {
-		return cliError("not_a_directory", fmt.Sprintf("%s is a %s", target, entry.Type), false)
+	if res.Entry.Type != "dir" {
+		return cliError("not_a_directory", fmt.Sprintf("%s is a %s", target, res.Entry.Type), false)
 	}
 	return nil
 }

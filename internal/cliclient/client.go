@@ -1,9 +1,7 @@
 // Package cliclient implements the one-shot bridge connection used by
 // the agbridge CLI subcommands. Each Invoke() call dials the gateway,
-// completes the Hello handshake (and optional Noise IK), invokes one
-// tool handler, and tears the connection down.
-//
-// This is the v0.0.2 replacement for the long-running MCP stdio bridge.
+// completes the Hello handshake (and optional Noise IK), invokes a typed
+// client operation, and tears the connection down.
 package cliclient
 
 import (
@@ -18,6 +16,7 @@ import (
 	"time"
 
 	"github.com/pw0rld/agbridge/internal/auth"
+	"github.com/pw0rld/agbridge/internal/capabilities"
 	"github.com/pw0rld/agbridge/internal/config"
 	"github.com/pw0rld/agbridge/internal/e2e"
 	"github.com/pw0rld/agbridge/internal/errcode"
@@ -38,20 +37,16 @@ type Options struct {
 	E2EMode             string
 	BridgeStaticKeyPath string
 	// DaemonPubkey is the target daemon's X25519 public key, base64-
-	// encoded. Same shape as config.BridgeConfig.DaemonPubkey. Decoded
-	// at the Noise IK call site via e2e.PubFromBase64.
+	// encoded. Decoded at the Noise IK call site via e2e.PubFromBase64.
 	DaemonPubkey string
 	Target       string
 	// TLSConfig optionally overrides the TLS config used to dial the
 	// gateway. When nil (production default), dial builds the config
 	// from GatewayTLSMode + CertPin via auth.RuntimeTLSConfig.
-	// Primarily for tests; advanced users can also inject custom mTLS.
 	TLSConfig *tls.Config
 }
 
-// OptionsFromBridgeConfig translates an existing v0.0.1 BridgeConfig
-// to Options. Used by the CLI when loading state.json + applying a
-// target override.
+// OptionsFromBridgeConfig translates a BridgeConfig to Options.
 func OptionsFromBridgeConfig(cfg *config.BridgeConfig) Options {
 	return Options{
 		GatewayURL:          cfg.GatewayURL,
@@ -66,27 +61,93 @@ func OptionsFromBridgeConfig(cfg *config.BridgeConfig) Options {
 	}
 }
 
-// Handler is the function shape we accept. Matches existing
-// (*router).execHandler / readFileHandler / etc signatures.
-type Handler func(ctx context.Context, args json.RawMessage) (any, error)
-
-// AdmissionError means the connection failed before Invoke called the
-// handler. No tool request could have reached the daemon.
+// AdmissionError means the connection failed before Invoke called fn.
+// No tool request could have reached the daemon.
 type AdmissionError struct{ Cause error }
 
 func (e AdmissionError) Error() string { return "connect: " + e.Cause.Error() }
 func (e AdmissionError) Unwrap() error { return e.Cause }
 
-// Invoke dials the gateway, completes the Hello handshake (and Noise
-// IK if e2e enabled), calls fn with a ready-to-use Client, then
-// closes the connection. Returns the handler's result.
-//
-// fn is called once. Its job is to build the args JSON and invoke
-// one tool handler against client.
-func Invoke(ctx context.Context, opts Options, fn func(ctx context.Context, c *Client) (any, error)) (any, error) {
+// StatusResult reports the target daemon's online/busy state returned by a
+// read-only StatusProbe handshake.
+type StatusResult struct {
+	Online        bool
+	Busy          bool
+	LastPongAgeMs int64
+}
+
+// StatusProbe performs a single read-only Hello{StatusOnly: true} check
+// against the gateway without acquiring an exclusive daemon lease or
+// triggering admission retries.
+func StatusProbe(ctx context.Context, opts Options) (StatusResult, error) {
+	tlsCfg, err := resolveTLSConfig(opts)
+	if err != nil {
+		return StatusResult{}, AdmissionError{Cause: err}
+	}
+	conn, err := wss.Dial(ctx, opts.GatewayURL, transport.Credentials{}, tlsCfg)
+	if err != nil {
+		return StatusResult{}, AdmissionError{Cause: fmt.Errorf("wss dial: %w", err)}
+	}
+	defer conn.Close()
+
+	helloBytes, err := handshake.Hello{
+		Role:         "bridge",
+		Name:         opts.AgentName,
+		Secret:       opts.APIKey,
+		TargetDaemon: opts.Target,
+		StatusOnly:   true,
+	}.Encode()
+	if err != nil {
+		return StatusResult{}, AdmissionError{Cause: errcode.New("bad_config", "encode hello: "+err.Error())}
+	}
+	if err := conn.Send(ctx, proto.Frame{Type: proto.FrameTypeHello, Payload: helloBytes}); err != nil {
+		return StatusResult{}, AdmissionError{Cause: fmt.Errorf("send hello: %w", err)}
+	}
+	ack, err := conn.Recv(ctx)
+	if err != nil {
+		return StatusResult{}, AdmissionError{Cause: fmt.Errorf("recv hello ack: %w", err)}
+	}
+	if ack.Type == proto.FrameTypeError {
+		return StatusResult{}, AdmissionError{Cause: frameError(ack)}
+	}
+	if ack.Type != proto.FrameTypeHelloAck {
+		return StatusResult{}, AdmissionError{
+			Cause: errcode.New("protocol_error", fmt.Sprintf("unexpected ack type: %v", ack.Type)),
+		}
+	}
+
+	// Legacy gateways that do not populate HelloAck.Payload only send HelloAck
+	// when the target daemon is online and admitted.
+	if len(ack.Payload) == 0 {
+		return StatusResult{Online: true, Busy: false, LastPongAgeMs: -1}, nil
+	}
+	var info handshake.StatusInfo
+	if err := json.Unmarshal(ack.Payload, &info); err != nil {
+		return StatusResult{}, AdmissionError{
+			Cause: errcode.New("protocol_error", "decode status ack: "+err.Error()),
+		}
+	}
+	res := StatusResult{
+		Online:        info.Online,
+		Busy:          info.Busy,
+		LastPongAgeMs: info.LastPongAgeMs,
+	}
+	if !info.Online {
+		return res, AdmissionError{
+			Cause: errcode.New("daemon_offline", fmt.Sprintf("daemon %q is offline", opts.Target)),
+		}
+	}
+	return res, nil
+}
+
+// Invoke dials the gateway, completes the Hello handshake (and Noise IK if
+// E2E is enabled), calls fn with a ready-to-use Client, then closes the
+// connection and returns fn's typed result.
+func Invoke[T any](ctx context.Context, opts Options, fn func(ctx context.Context, c *Client) (T, error)) (T, error) {
+	var zero T
 	c, err := dialForCall(ctx, opts)
 	if err != nil {
-		return nil, AdmissionError{Cause: err}
+		return zero, AdmissionError{Cause: err}
 	}
 	defer c.Close()
 	return fn(ctx, c)
@@ -130,9 +191,8 @@ func dialForCall(ctx context.Context, opts Options) (*Client, error) {
 	return c, err
 }
 
-// Client wraps a live, handshook bridge connection. Exposes the
-// existing tool handlers (exec, read_file, write_file, etc) bound to
-// this connection via the embedded Router.
+// Client wraps a live, handshook bridge connection and exposes strongly
+// typed remote operations backed by its Router.
 type Client struct {
 	conn      *wss.Conn
 	opts      Options
@@ -144,9 +204,58 @@ type Client struct {
 	closeErr  error
 }
 
-// Router returns the live router for callers (CLI subcommands) that
-// need to invoke handler methods directly.
+// Router returns the underlying Router for low-level callers or tests.
 func (c *Client) Router() *Router { return c.router }
+
+// Exec runs a command on the target daemon and streams its stdout/stderr.
+func (c *Client) Exec(ctx context.Context, req ExecRequest) (ExecResult, error) {
+	return c.router.Exec(ctx, req)
+}
+
+// ReadFile reads a file from the target daemon into memory (up to 10 MiB).
+func (c *Client) ReadFile(ctx context.Context, req ReadFileRequest) (ReadFileResult, error) {
+	return c.router.ReadFile(ctx, req)
+}
+
+// WriteFile atomically writes a file on the target daemon (up to 10 MiB).
+func (c *Client) WriteFile(ctx context.Context, req WriteFileRequest) (WriteFileResult, error) {
+	return c.router.WriteFile(ctx, req)
+}
+
+// EditFile performs an atomic literal string replacement on the target daemon.
+func (c *Client) EditFile(ctx context.Context, req EditFileRequest) (EditFileResult, error) {
+	return c.router.EditFile(ctx, req)
+}
+
+// Stat returns metadata for a single path on the target daemon.
+func (c *Client) Stat(ctx context.Context, req StatRequest) (StatResult, error) {
+	return c.router.Stat(ctx, req)
+}
+
+// ListDir returns the immediate children of a directory on the target daemon.
+func (c *Client) ListDir(ctx context.Context, req ListDirRequest) (ListDirResult, error) {
+	return c.router.ListDir(ctx, req)
+}
+
+// Search searches file contents on the target daemon.
+func (c *Client) Search(ctx context.Context, req SearchRequest) (SearchResult, error) {
+	return c.router.Search(ctx, req)
+}
+
+// Capabilities fetches the target daemon's runtime policy and limits.
+func (c *Client) Capabilities(ctx context.Context) (capabilities.Capabilities, error) {
+	return c.router.Capabilities(ctx)
+}
+
+// Upload streams a file to the target daemon.
+func (c *Client) Upload(ctx context.Context, req UploadRequest) (TransferResult, error) {
+	return c.router.Upload(ctx, req)
+}
+
+// Download streams a file from the target daemon.
+func (c *Client) Download(ctx context.Context, req DownloadRequest) (TransferResult, error) {
+	return c.router.Download(ctx, req)
+}
 
 // Close tears down the runReader goroutine + WSS connection. Safe to
 // call concurrently from signal handlers and deferred cleanup paths;
@@ -165,26 +274,25 @@ func (c *Client) Close() error {
 	return c.closeErr
 }
 
-// dial implements the v0.0.2 connect flow:
-//  1. wss.Dial with TLS (pin or webpki)
-//  2. send Hello{Role:"bridge"}, recv HelloAck
-//  3. (e2e) Noise IK XX
-//
-// Returns a Client ready for one handler call.
+func resolveTLSConfig(opts Options) (*tls.Config, error) {
+	if opts.TLSConfig != nil {
+		return opts.TLSConfig, nil
+	}
+	tlsCfg, err := auth.RuntimeTLSConfig(opts.GatewayTLSMode, opts.CertPin)
+	if err != nil {
+		return nil, errcode.New("bad_config", "tls config: "+err.Error())
+	}
+	return tlsCfg, nil
+}
+
 func dial(ctx context.Context, opts Options) (*Client, error) {
 	return dialWithReaderContext(ctx, ctx, opts)
 }
 
 func dialWithReaderContext(ctx, callCtx context.Context, opts Options) (*Client, error) {
-	var tlsCfg *tls.Config
-	if opts.TLSConfig != nil {
-		tlsCfg = opts.TLSConfig
-	} else {
-		var err error
-		tlsCfg, err = auth.RuntimeTLSConfig(opts.GatewayTLSMode, opts.CertPin)
-		if err != nil {
-			return nil, errcode.New("bad_config", "tls config: "+err.Error())
-		}
+	tlsCfg, err := resolveTLSConfig(opts)
+	if err != nil {
+		return nil, err
 	}
 	conn, err := wss.Dial(ctx, opts.GatewayURL, transport.Credentials{}, tlsCfg)
 	if err != nil {
@@ -225,10 +333,8 @@ func dialWithReaderContext(ctx, callCtx context.Context, opts Options) (*Client,
 		}
 	}
 
-	// Build the Router AFTER Hello and Noise IK complete. runReader
-	// reads off conn.Recv and would race the synchronous Noise frames
-	// if started any earlier — handshakeE2E.Send/Recv would lose their
-	// reply to runReader's loop.
+	// Build the Router AFTER Hello and Noise IK complete so runReader never
+	// races synchronous handshake frames on conn.Recv.
 	bcfg := &config.BridgeConfig{
 		GatewayURL:          opts.GatewayURL,
 		AgentName:           opts.AgentName,
@@ -249,8 +355,6 @@ func dialWithReaderContext(ctx, callCtx context.Context, opts Options) (*Client,
 	}
 	c.router = rt
 	c.cancel = cancel
-	// Install the negotiated E2E session on the router so sendInner
-	// encrypts subsequent Route frames with the right keys + sid.
 	if c.session != nil {
 		rt.installSession(c.session, c.sessionID)
 	}
@@ -261,12 +365,7 @@ func dialWithReaderContext(ctx, callCtx context.Context, opts Options) (*Client,
 // handshakeE2E runs the Noise IK initiator role over the live conn,
 // using the bridge static key from disk and the target daemon's public
 // key from opts. On success the session is stored on the Client so
-// subsequent tool calls can encrypt/decrypt Route payloads.
-//
-// Ported from cmd/agbridge/bridge.go (doBridgeNoiseHandshake + the
-// e2e setup half of newRouter). The CLI variant skips the router's
-// install-session / replace-conn dance — Client owns the conn until
-// Close().
+// subsequent tool calls encrypt and authenticate Route payloads.
 func (c *Client) handshakeE2E(ctx context.Context) error {
 	bridgeKey, err := e2e.LoadStatic(c.opts.BridgeStaticKeyPath)
 	if err != nil {

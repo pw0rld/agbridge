@@ -32,6 +32,9 @@ import (
 // Exercise the real CLI, TLS, enrollment, Noise IK and local file IO while
 // asserting that the remote paths retain their POSIX semantics.
 func TestCLIPlatformRoundTrip(t *testing.T) {
+	prev := g
+	defer func() { g = prev }()
+
 	key, err := e2e.GenerateStatic()
 	if err != nil {
 		t.Fatal(err)
@@ -41,6 +44,7 @@ func TestCLIPlatformRoundTrip(t *testing.T) {
 	var bridgePub string
 	var gatewayURL, pin string
 	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", handleGatewayHealthz)
 	mux.HandleFunc("/v1/enroll", func(w http.ResponseWriter, r *http.Request) {
 		var req gateway.EnrollRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Token == "" {
@@ -92,6 +96,11 @@ func TestCLIPlatformRoundTrip(t *testing.T) {
 		h, err := handshake.DecodeHello(f.Payload)
 		if err != nil || f.Type != proto.FrameTypeHello || h.Role != "bridge" || h.Secret != "test-key" || h.TargetDaemon != "lab" {
 			t.Errorf("unexpected hello: %+v, %v", h, err)
+			return
+		}
+		if h.StatusOnly {
+			statusBytes, _ := json.Marshal(handshake.StatusInfo{Online: true, Busy: false, LastPongAgeMs: 5})
+			send(proto.Frame{Type: proto.FrameTypeHelloAck, Payload: statusBytes})
 			return
 		}
 		send(proto.Frame{Type: proto.FrameTypeHelloAck})

@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 
 	"github.com/spf13/cobra"
@@ -11,10 +10,9 @@ import (
 )
 
 // newEditCmd performs a literal old→new substitution on a file on the
-// daemon via EditFileHandler. Atomic: the daemon backs up the original
-// to a sibling .bak before swapping in the rewritten file. By default
-// --old must occur exactly once; pass --replace-all to swap every
-// occurrence.
+// daemon via Client.EditFile. Atomic: the daemon backs up the original
+// before swapping in the rewritten file. By default --old must occur
+// exactly once; pass --replace-all to swap every occurrence.
 func newEditCmd() *cobra.Command {
 	var oldStr string
 	var newStr string
@@ -29,8 +27,7 @@ func newEditCmd() *cobra.Command {
 				return err
 			}
 			if oldStr == "" {
-				err := fmt.Errorf("--old is required and must not be empty")
-				return cliError("bad_payload", err.Error(), false)
+				return cliError("bad_payload", "--old is required and must not be empty", false)
 			}
 			return runEdit(cmd, args[0], oldStr, newStr, replaceAll, opts)
 		},
@@ -52,51 +49,33 @@ func runEdit(cmd *cobra.Command, path, oldStr, newStr string, replaceAll bool, o
 	}
 	path = resolved
 
-	res, err := cliclient.Invoke(ctx, opts, func(ctx context.Context, c *cliclient.Client) (any, error) {
-		argsJSON, _ := json.Marshal(map[string]any{
-			"path":        path,
-			"old_string":  oldStr,
-			"new_string":  newStr,
-			"replace_all": replaceAll,
+	res, err := cliclient.Invoke(ctx, opts, func(ctx context.Context, c *cliclient.Client) (cliclient.EditFileResult, error) {
+		return c.EditFile(ctx, cliclient.EditFileRequest{
+			Path:       path,
+			OldString:  oldStr,
+			NewString:  newStr,
+			ReplaceAll: replaceAll,
 		})
-		return c.Router().EditFileHandler(ctx, argsJSON)
 	})
 	if err != nil {
 		return callError(err, false)
 	}
-	rmap, ok := res.(map[string]any)
-	if !ok {
-		return cliError("protocol_error", fmt.Sprintf("unexpected handler shape: %T", res), false)
-	}
-	if isErr, _ := rmap["isError"].(bool); isErr {
-		return toolResultError(rmap, false)
-	}
-
-	meta, _ := rmap["_meta"].(map[string]any)
-	var size int64
-	if s, ok := meta["size"].(int64); ok {
-		size = s
-	} else if s, ok := meta["size"].(float64); ok {
-		size = int64(s)
-	}
-	sha, _ := meta["sha256"].(string)
-	backup, _ := meta["backup_path"].(string)
 
 	if g.json {
 		out := map[string]any{
 			"path":   path,
-			"size":   size,
-			"sha256": sha,
+			"size":   res.Size,
+			"sha256": res.Sha256,
 		}
-		if backup != "" {
-			out["backup_path"] = backup
+		if res.BackupPath != "" {
+			out["backup_path"] = res.BackupPath
 		}
 		printJSON(cmd.OutOrStdout(), out)
 		return nil
 	}
-	fmt.Fprintf(cmd.OutOrStdout(), "edited %d bytes in %s (sha256=%s)\n", size, path, sha)
-	if backup != "" {
-		fmt.Fprintf(cmd.OutOrStdout(), "backup: %s\n", backup)
+	fmt.Fprintf(cmd.OutOrStdout(), "edited %d bytes in %s (sha256=%s)\n", res.Size, path, res.Sha256)
+	if res.BackupPath != "" {
+		fmt.Fprintf(cmd.OutOrStdout(), "backup: %s\n", res.BackupPath)
 	}
 	return nil
 }

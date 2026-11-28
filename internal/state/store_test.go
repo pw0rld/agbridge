@@ -213,3 +213,35 @@ func TestUpdateBridgePreservesConcurrentChanges(t *testing.T) {
 		t.Fatalf("saved directories = %v, want %d independent updates", st.WorkingDirs, callers)
 	}
 }
+
+func TestUpdateDaemonPreservesConcurrentChanges(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	if err := SaveDaemon(path, &DaemonState{Version: CurrentVersion, DaemonName: "lab01", APIKey: "k"}); err != nil {
+		t.Fatal(err)
+	}
+
+	const callers = 8
+	var wg sync.WaitGroup
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			err := UpdateDaemon(path, func(s *DaemonState) error {
+				s.EnvAllowlist = append(s.EnvAllowlist, "ENV_"+strconv.Itoa(idx))
+				return nil
+			})
+			if err != nil {
+				t.Errorf("UpdateDaemon[%d]: %v", idx, err)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	st, err := LoadDaemon(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.EnvAllowlist) != callers {
+		t.Fatalf("EnvAllowlist = %v, want %d entries", st.EnvAllowlist, callers)
+	}
+}

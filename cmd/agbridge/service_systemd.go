@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"os/user"
@@ -68,9 +69,7 @@ func resolveServiceUser(explicit string, lk userLookup) (*serviceUser, error) {
 
 // daemonServicePlan is the resolved intent for installing the daemon
 // service, computed BEFORE state is written so the state dir can be
-// placed where the service user can actually reach it (root's home is
-// 0700, so a system service running as another user must not keep its
-// state under /root).
+// placed where the service user can actually reach it.
 type daemonServicePlan struct {
 	System   bool         // true → system service (root); false → --user service
 	User     *serviceUser // system mode: the run-as account
@@ -80,11 +79,6 @@ type daemonServicePlan struct {
 // planDaemonService decides how the daemon service will be installed and
 // where its state should live, given the enroll euid, the --service-user
 // flag, the requested state dir, and whether --state-dir was explicit.
-//
-// euid==0 → system service running as a resolved non-root user; when
-// --state-dir wasn't given, state defaults to that user's home (NOT
-// root's, which the service user couldn't traverse). Non-root → --user
-// service; state dir is left as-is.
 func planDaemonService(euid int, serviceUserFlag, stateDir string, stateDirExplicit bool, lk userLookup) (daemonServicePlan, error) {
 	if euid == 0 {
 		u, err := resolveServiceUser(serviceUserFlag, lk)
@@ -100,8 +94,7 @@ func planDaemonService(euid int, serviceUserFlag, stateDir string, stateDirExpli
 	return daemonServicePlan{System: false, StateDir: stateDir}, nil
 }
 
-// osUserLookup is the production userLookup backed by os/user (pure-Go
-// /etc/passwd parser under CGO_ENABLED=0).
+// osUserLookup is the production userLookup backed by os/user.
 type osUserLookup struct{}
 
 func (osUserLookup) byName(name string) (*serviceUser, error) {
@@ -146,8 +139,8 @@ type daemonServiceResult struct {
 	Err         error
 }
 
-// renderSystemUnit builds a system-level unit that runs the daemon as a
-// non-root User=. exePath/stateDir are systemd-quoted.
+// renderSystemUnit builds a hardened system-level unit that runs the daemon
+// as a non-root User=. exePath/stateDir are systemd-quoted.
 func renderSystemUnit(exePath, stateDir string, u *serviceUser) (string, error) {
 	if strings.ContainsAny(exePath, "\r\n") || strings.ContainsAny(stateDir, "\r\n") {
 		return "", errors.New("paths cannot contain newlines")
@@ -165,14 +158,18 @@ Group=%s
 ExecStart=%s daemon --state-dir %s
 Restart=always
 RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+LockPersonality=true
+PrivateTmp=true
 
 [Install]
 WantedBy=multi-user.target
 `, u.Name, u.Group, systemdQuoteArg(exePath), systemdQuoteArg(stateDir)), nil
 }
 
-// renderUserUnit builds a --user unit (no User= line; runs as the
-// invoking user).
+// renderUserUnit builds a hardened --user unit (no User= or PrivateTmp= line;
+// runs under the invoking user's systemd manager).
 func renderUserUnit(exePath, stateDir string) (string, error) {
 	if strings.ContainsAny(exePath, "\r\n") || strings.ContainsAny(stateDir, "\r\n") {
 		return "", errors.New("paths cannot contain newlines")
@@ -188,6 +185,9 @@ Type=simple
 ExecStart=%s daemon --state-dir %s
 Restart=always
 RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+LockPersonality=true
 
 [Install]
 WantedBy=default.target
@@ -202,10 +202,7 @@ func systemdQuoteArg(s string) string {
 }
 
 // installDaemonService installs and starts a systemd unit for the daemon
-// according to a plan computed by planDaemonService. It is best-effort:
-// on any failure it returns a result whose Err is set so the caller can
-// fall back to printing manual instructions. planErr carries a failure
-// from planning (e.g. root with no resolvable service user).
+// according to a plan computed by planDaemonService.
 func installDaemonService(ctx context.Context, stateDir string, plan daemonServicePlan, planErr error) daemonServiceResult {
 	res := daemonServiceResult{Name: daemonSystemdServiceName}
 	if plan.System {
@@ -257,8 +254,6 @@ func setupSystemService(ctx context.Context, res daemonServiceResult, exe, state
 		res.Err = err
 		return res
 	}
-	// The daemon runs as u; it must own its state dir + keys, and be able
-	// to traverse any parent dirs we just created as root.
 	if err := chownStateTree(stateDir, u); err != nil {
 		res.Err = fmt.Errorf("chown %s to %s: %w", stateDir, u.Name, err)
 		return res
@@ -314,29 +309,28 @@ func setupUserService(ctx context.Context, res daemonServiceResult, exe, stateDi
 	return res
 }
 
-// ensureNoSymlinkBelowHome refuses if any existing path component of
-// stateDir *below* home is a symlink. The service user owns their home
-// and everything under it, so a symlinked component there could redirect
-// root's MkdirAll/chown to an attacker-chosen target (local privesc).
-// Components at or above home are admin-controlled and not checked, so
-// legitimately symlinked parents (e.g. /home) don't trip this.
-func ensureNoSymlinkBelowHome(stateDir, home string) error {
-	if home == "" {
-		return nil
+// ensureNoSymlinkPath inspects EVERY component of stateDir from the root
+// downward (regardless of whether stateDir lies inside or outside u.Home)
+// and refuses if any existing path component is a symbolic link.
+func ensureNoSymlinkPath(stateDir string) error {
+	abs, err := filepath.Abs(stateDir)
+	if err != nil {
+		return err
 	}
-	home = strings.TrimRight(filepath.Clean(home), "/")
-	dir := filepath.Clean(stateDir)
-	if dir == home || !strings.HasPrefix(dir, home+"/") {
-		return nil // not under the untrusted user's home
-	}
-	rel := strings.TrimPrefix(dir, home+"/")
-	cur := home
-	for _, part := range strings.Split(rel, "/") {
+	clean := filepath.Clean(abs)
+	vol := filepath.VolumeName(clean)
+	rest := strings.TrimPrefix(clean, vol)
+	sep := string(os.PathSeparator)
+	cur := vol + sep
+	for _, part := range strings.Split(strings.TrimPrefix(rest, sep), sep) {
+		if part == "" || part == "." {
+			continue
+		}
 		cur = filepath.Join(cur, part)
 		fi, err := os.Lstat(cur)
 		if err != nil {
 			if os.IsNotExist(err) {
-				return nil // remaining components don't exist yet; nothing to hijack
+				return nil
 			}
 			return err
 		}
@@ -347,30 +341,162 @@ func ensureNoSymlinkBelowHome(stateDir, home string) error {
 	return nil
 }
 
-func chownRecursive(root string, uid, gid int) error {
-	return filepath.Walk(root, func(path string, _ os.FileInfo, err error) error {
+// ensureNoSymlinkBelowHome refuses if any existing path component of
+// stateDir below home is a symlink, and when stateDir is outside home,
+// enforces full component checks via ensureNoSymlinkPath (S-6).
+func ensureNoSymlinkBelowHome(stateDir, home string) error {
+	dir := filepath.Clean(stateDir)
+	if home == "" {
+		return ensureNoSymlinkPath(dir)
+	}
+	cleanHome := strings.TrimRight(filepath.Clean(home), string(os.PathSeparator))
+	if dir == cleanHome {
+		fi, err := os.Lstat(dir)
+		if err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		if err == nil && fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to use state dir: %q is a symlink", dir)
+		}
+		return nil
+	}
+	prefix := cleanHome + string(os.PathSeparator)
+	if !strings.HasPrefix(dir, prefix) {
+		return ensureNoSymlinkPath(dir)
+	}
+	rel := strings.TrimPrefix(dir, prefix)
+	cur := cleanHome
+	for _, part := range strings.Split(rel, string(os.PathSeparator)) {
+		if part == "" {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		fi, err := os.Lstat(cur)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to use state dir: %q is a symlink", cur)
+		}
+	}
+	return nil
+}
+
+// mkdirAllNoSymlink creates each missing directory component step-by-step,
+// verifying via Lstat/O_NOFOLLOW at every component that no symlink exists.
+func mkdirAllNoSymlink(stateDir string, perm os.FileMode) error {
+	abs, err := filepath.Abs(stateDir)
+	if err != nil {
+		return err
+	}
+	clean := filepath.Clean(abs)
+	vol := filepath.VolumeName(clean)
+	rest := strings.TrimPrefix(clean, vol)
+	sep := string(os.PathSeparator)
+	cur := vol + sep
+	for _, part := range strings.Split(strings.TrimPrefix(rest, sep), sep) {
+		if part == "" || part == "." {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		fi, err := os.Lstat(cur)
+		if err != nil {
+			if !os.IsNotExist(err) {
+				return err
+			}
+			if mkErr := os.Mkdir(cur, perm); mkErr != nil && !os.IsExist(mkErr) {
+				return mkErr
+			}
+			fi, err = os.Lstat(cur)
+			if err != nil {
+				return err
+			}
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to use state dir: %q is a symlink", cur)
+		}
+		if !fi.IsDir() {
+			return fmt.Errorf("refusing to use state dir: %q is not a directory", cur)
+		}
+	}
+	return nil
+}
+
+// ensureNoSymlinkTree walks root without following symlinks and rejects any
+// symbolic link at or inside root.
+func ensureNoSymlinkTree(root string) error {
+	fi, err := os.Lstat(root)
+	if err != nil {
+		return err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing symlink in state tree: %q", root)
+	}
+	if !fi.IsDir() {
+		return fmt.Errorf("state dir %q is not a directory", root)
+	}
+	return filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing symlink in state tree: %q", p)
+		}
+		info, err := os.Lstat(p)
 		if err != nil {
 			return err
 		}
-		return os.Lchown(path, uid, gid)
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing symlink in state tree: %q", p)
+		}
+		return nil
+	})
+}
+
+func chownRecursiveNoFollow(root string, uid, gid int) error {
+	if err := ensureNoSymlinkTree(root); err != nil {
+		return err
+	}
+	return filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to chown symlink %q", p)
+		}
+		return chownPathNoFollow(p, uid, gid)
 	})
 }
 
 // chownStateTree gives the service user ownership of the state dir (its
-// state.json + keys) and of any parent dirs *under the user's home* that
-// we may have created as root — otherwise a root-owned 0700 parent such
-// as ~/.config would block the service user from traversing to its
-// state. The user's home itself is never chowned.
+// state.json + keys) and of any parent dirs under the user's home that
+// were created as root, rejecting symlinks across every component and inside
+// the state tree without following symlinks (S-6).
 func chownStateTree(stateDir string, u *serviceUser) error {
-	if err := chownRecursive(stateDir, u.UID, u.GID); err != nil {
+	if u == nil {
+		return errors.New("nil service user")
+	}
+	cleanStateDir, err := filepath.Abs(stateDir)
+	if err != nil {
+		return err
+	}
+	cleanStateDir = filepath.Clean(cleanStateDir)
+	if err := ensureNoSymlinkPath(cleanStateDir); err != nil {
+		return err
+	}
+	if err := chownRecursiveNoFollow(cleanStateDir, u.UID, u.GID); err != nil {
 		return err
 	}
 	if u.Home == "" {
 		return nil
 	}
-	prefix := strings.TrimRight(u.Home, "/") + "/"
-	for p := filepath.Dir(stateDir); strings.HasPrefix(p, prefix); p = filepath.Dir(p) {
-		if err := os.Lchown(p, u.UID, u.GID); err != nil {
+	cleanHome := strings.TrimRight(filepath.Clean(u.Home), string(os.PathSeparator))
+	prefix := cleanHome + string(os.PathSeparator)
+	for p := filepath.Dir(cleanStateDir); strings.HasPrefix(p, prefix); p = filepath.Dir(p) {
+		if err := chownDirNoFollow(p, u.UID, u.GID); err != nil {
 			return err
 		}
 	}

@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,10 +16,6 @@ import (
 	"github.com/pw0rld/agbridge/internal/config"
 )
 
-// TestPutLiveAgainstFixture exercises the full UploadHandler round-trip
-// in local_path mode: bridge reads /tmp/src, streams 1 MiB chunks to
-// the daemon, daemon writes /tmp/dst atomically. Verifies bytes match
-// and the printed sha256 matches the computed one.
 func TestPutLiveAgainstFixture(t *testing.T) {
 	srcDir := t.TempDir()
 	dstDir := t.TempDir()
@@ -33,8 +30,9 @@ func TestPutLiveAgainstFixture(t *testing.T) {
 		DefaultWorkingDir: dstDir,
 	})
 	opts := env.newCLIOpts()
+	prev := g
 	g.timeout = 5 * time.Second
-	defer func() { g.timeout = 0 }()
+	defer func() { g = prev }()
 
 	var out bytes.Buffer
 	cmd := newPutCmd()
@@ -58,7 +56,47 @@ func TestPutLiveAgainstFixture(t *testing.T) {
 	}
 }
 
-// TestParseMode covers octal parsing + empty/zero handling.
+// TestPutProgressWritesToStderrWithoutPollutingJSON verifies A-3.
+func TestPutProgressWritesToStderrWithoutPollutingJSON(t *testing.T) {
+	srcDir := t.TempDir()
+	dstDir := t.TempDir()
+	srcPath := filepath.Join(srcDir, "upload.bin")
+	dstPath := filepath.Join(dstDir, "upload.bin")
+	body := bytes.Repeat([]byte("xyz987"), 4096)
+	if err := os.WriteFile(srcPath, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	env := setupPhase4(t, &config.DaemonConfig{DefaultWorkingDir: dstDir})
+	opts := env.newCLIOpts()
+	prev := g
+	g.timeout = 5 * time.Second
+	g.json = true
+	defer func() { g = prev }()
+
+	var stdout, stderr bytes.Buffer
+	cmd := newPutCmd()
+	cmd.SetOut(&stdout)
+	cmd.SetErr(&stderr)
+	cmd.SetContext(env.ctx)
+	if err := cmd.Flags().Set("progress", "true"); err != nil {
+		t.Fatal(err)
+	}
+	if err := runPut(cmd, srcPath, dstPath, 0o644, opts); err != nil {
+		t.Fatalf("put --progress --json: %v", err)
+	}
+	if !strings.Contains(stderr.String(), "upload:") {
+		t.Fatalf("expected upload progress on stderr, got: %q", stderr.String())
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(stdout.Bytes(), &parsed); err != nil {
+		t.Fatalf("stdout JSON polluted by progress: %v (%q)", err, stdout.String())
+	}
+	if parsed["_schema"] != float64(1) {
+		t.Fatalf("missing _schema=1: %+v", parsed)
+	}
+}
+
 func TestParseMode(t *testing.T) {
 	cases := []struct {
 		in   string

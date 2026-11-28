@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -25,10 +24,9 @@ func newCertCmd() *cobra.Command {
 
 func newCertGenCmd() *cobra.Command {
 	var (
-		cn       string
-		outDir   string
-		days     int
-		emitJSON bool
+		cn     string
+		outDir string
+		days   int
 	)
 	cmd := &cobra.Command{
 		Use:   "gen",
@@ -60,12 +58,13 @@ func newCertGenCmd() *cobra.Command {
 			if err := os.WriteFile(pinPath, []byte(out.Pin+"\n"), 0o644); err != nil {
 				return fmt.Errorf("write pin: %w", err)
 			}
-			if emitJSON {
-				return json.NewEncoder(cmd.OutOrStdout()).Encode(map[string]string{
+			if g.json {
+				printJSON(cmd.OutOrStdout(), map[string]any{
 					"cert": certPath,
 					"key":  keyPath,
 					"pin":  out.Pin,
 				})
+				return nil
 			}
 			fmt.Fprintf(cmd.OutOrStdout(), "cert: %s\nkey:  %s\npin:  %s (also at %s)\n",
 				certPath, keyPath, out.Pin, pinPath)
@@ -75,6 +74,5 @@ func newCertGenCmd() *cobra.Command {
 	cmd.Flags().StringVar(&cn, "cn", "agbridge", "Subject Common Name")
 	cmd.Flags().StringVar(&outDir, "out", ".", "output directory")
 	cmd.Flags().IntVar(&days, "days", 365, "validity period in days")
-	cmd.Flags().BoolVar(&emitJSON, "json", false, "emit machine-readable JSON")
 	return cmd
 }

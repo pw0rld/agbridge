@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 
 	"github.com/spf13/cobra"
@@ -33,22 +32,19 @@ func runCaps(cmd *cobra.Command, opts cliclient.Options) error {
 	ctx, cancel := context.WithTimeout(cmd.Context(), g.timeout)
 	defer cancel()
 
-	res, err := cliclient.Invoke(ctx, opts, func(ctx context.Context, c *cliclient.Client) (any, error) {
-		return c.Router().CapabilitiesHandler(ctx, json.RawMessage(`{}`))
+	caps, err := cliclient.Invoke(ctx, opts, func(ctx context.Context, c *cliclient.Client) (capabilities.Capabilities, error) {
+		return c.Capabilities(ctx)
 	})
 	if err != nil {
 		return callError(err, true)
 	}
-	resMap, ok := res.(map[string]any)
-	if !ok {
-		return cliError("protocol_error", fmt.Sprintf("unexpected result shape: %T", res), false)
+	envAllowlist := caps.EnvAllowlist
+	if envAllowlist == nil {
+		envAllowlist = []string{}
 	}
-	if isErr, _ := resMap["isError"].(bool); isErr {
-		return toolResultError(resMap, true)
-	}
-	caps, ok := extractCapabilities(resMap)
-	if !ok {
-		return cliError("protocol_error", "capabilities missing from response", false)
+	forbiddenPorts := caps.ForbiddenPorts
+	if forbiddenPorts == nil {
+		forbiddenPorts = []int{}
 	}
 	if g.json {
 		printJSON(cmd.OutOrStdout(), map[string]any{
@@ -58,8 +54,8 @@ func runCaps(cmd *cobra.Command, opts cliclient.Options) error {
 			"agbridge_version":    caps.AgbridgeVersion,
 			"exec_enabled":        caps.ExecEnabled,
 			"default_working_dir": caps.DefaultWorkingDir,
-			"env_allowlist":       caps.EnvAllowlist,
-			"forbidden_ports":     caps.ForbiddenPorts,
+			"env_allowlist":       envAllowlist,
+			"forbidden_ports":     forbiddenPorts,
 			"max_file_bytes":      caps.MaxFileBytes,
 		})
 		return nil
@@ -70,36 +66,7 @@ func runCaps(cmd *cobra.Command, opts cliclient.Options) error {
 	fmt.Fprintf(cmd.OutOrStdout(), "max_file_bytes:      %d\n", caps.MaxFileBytes)
 	fmt.Fprintf(cmd.OutOrStdout(), "exec_enabled:        %v\n", caps.ExecEnabled)
 	fmt.Fprintf(cmd.OutOrStdout(), "default_working_dir: %v\n", caps.DefaultWorkingDir)
-	fmt.Fprintf(cmd.OutOrStdout(), "env_allowlist:       %v\n", caps.EnvAllowlist)
-	fmt.Fprintf(cmd.OutOrStdout(), "forbidden_ports:     %v\n", caps.ForbiddenPorts)
+	fmt.Fprintf(cmd.OutOrStdout(), "env_allowlist:       %v\n", envAllowlist)
+	fmt.Fprintf(cmd.OutOrStdout(), "forbidden_ports:     %v\n", forbiddenPorts)
 	return nil
-}
-
-// toolErrorFields pulls the canonical (error_code, message) pair out of
-// an mcpErrorResult envelope. Returns ("", "") if the shape is unexpected.
-func toolErrorFields(res map[string]any) (code, message string) {
-	meta, _ := res["_meta"].(map[string]any)
-	code, _ = meta["error_code"].(string)
-	message, _ = meta["message"].(string)
-	if message == "" {
-		// Fall back to the first content text — handlers always emit one.
-		if cs, ok := res["content"].([]any); ok && len(cs) > 0 {
-			if m, ok := cs[0].(map[string]any); ok {
-				message, _ = m["text"].(string)
-			}
-		}
-	}
-	return code, message
-}
-
-// extractCapabilities reads the typed capabilities.Capabilities value
-// out of the handler result. CapabilitiesHandler stores the struct
-// directly (not a map), so a simple type assertion is enough.
-func extractCapabilities(res map[string]any) (capabilities.Capabilities, bool) {
-	meta, ok := res["_meta"].(map[string]any)
-	if !ok {
-		return capabilities.Capabilities{}, false
-	}
-	caps, ok := meta["capabilities"].(capabilities.Capabilities)
-	return caps, ok
 }

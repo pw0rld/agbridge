@@ -92,3 +92,37 @@ func setupPhase4(t *testing.T, dcfg *config.DaemonConfig) *phase4Env {
 
 	return &phase4Env{ctx: ctx, gatewayURL: u, cliCfg: cliCfg}
 }
+
+func setupGatewayOnlyForStatusTest(t *testing.T) *phase4Env {
+	t.Helper()
+	srvCfg, cliCfg := testcerts.MustGenerate(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
+	aud, err := audit.Open(auditPath)
+	if err != nil {
+		t.Fatalf("audit: %v", err)
+	}
+	t.Cleanup(func() { aud.Close() })
+
+	cfg := &config.GatewayConfig{
+		Listen:    "127.0.0.1:0",
+		AuditPath: auditPath,
+		Agents: []config.AgentEntry{{
+			Name:           "claude-laptop",
+			APIKeyHash:     "sha256:" + auth.SHA256Hex([]byte("api-key-1")),
+			AllowedDaemons: []string{"lab01"},
+		}},
+		Daemons: []config.DaemonEntry{{
+			Name:      "lab01",
+			TokenHash: "sha256:" + auth.SHA256Hex([]byte("daemon-tok-1")),
+		}},
+	}
+	inst, err := gateway.Run(ctx, srvCfg, cfg, aud)
+	if err != nil {
+		t.Fatalf("gateway: %v", err)
+	}
+	u := (&url.URL{Scheme: "wss", Host: inst.Addr.String(), Path: "/"}).String()
+	return &phase4Env{ctx: ctx, gatewayURL: u, cliCfg: cliCfg}
+}

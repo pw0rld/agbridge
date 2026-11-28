@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"syscall"
@@ -45,6 +46,29 @@ func (e commandError) Unwrap() error { return e.problem }
 
 func cliError(code, message string, retrySafe bool) error {
 	return commandError{problem: errcode.New(code, message), retrySafe: retrySafe}
+}
+
+// alreadyReportedError marks an error whose machine-readable failure payload
+// was already written by the subcommand itself (e.g. `enroll --json` or
+// `doctor --json` writing their structured step outcome to stdout), preventing
+// executeRoot from emitting a second conflicting JSON object to stderr.
+type alreadyReportedError struct {
+	err error
+}
+
+func (e alreadyReportedError) Error() string { return e.err.Error() }
+func (e alreadyReportedError) Unwrap() error { return e.err }
+
+func markAlreadyReported(err error) error {
+	if err == nil {
+		return nil
+	}
+	return alreadyReportedError{err: err}
+}
+
+func isAlreadyReported(err error) bool {
+	var reported alreadyReportedError
+	return errors.As(err, &reported)
 }
 
 // callError preserves codes sent by the gateway and daemon. Read-only calls
@@ -96,14 +120,6 @@ func transientConnectionError(err error) bool {
 	return false
 }
 
-func toolResultError(res map[string]any, readOnly bool) error {
-	code, message := toolErrorFields(res)
-	if code == "" {
-		return cliError("protocol_error", "tool error response missing code", false)
-	}
-	return callError(errcode.New(code, message), readOnly)
-}
-
 func reportCLIError(w io.Writer, err error) {
 	var failure commandError
 	if errors.As(err, &failure) {
@@ -116,4 +132,20 @@ func reportCLIError(w io.Writer, err error) {
 		return
 	}
 	printErrorJSON(w, "command_failed", err.Error(), false)
+}
+
+// newProgressEmitter builds a human-readable progress writer targeting stderr
+// so `get --progress` / `put --progress` never pollute stdout `--json`.
+func newProgressEmitter(w io.Writer, label string) cliclient.ProgressEmitter {
+	return func(cur float64, total *float64, _ string) {
+		if total != nil && *total > 0 {
+			pct := (cur / *total) * 100
+			if pct > 100 {
+				pct = 100
+			}
+			fmt.Fprintf(w, "%s: %d / %d bytes (%.0f%%)\n", label, int64(cur), int64(*total), pct)
+			return
+		}
+		fmt.Fprintf(w, "%s: %d bytes\n", label, int64(cur))
+	}
 }

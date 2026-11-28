@@ -2,29 +2,21 @@ package main
 
 import (
 	"context"
-	"encoding/base64"
-	"encoding/json"
 	"fmt"
 	"io"
 	"os"
-	"unicode/utf8"
 
 	"github.com/spf13/cobra"
 
 	"github.com/pw0rld/agbridge/internal/cliclient"
 )
 
-// newWriteCmd writes a file on the daemon via WriteFileHandler.
+// newWriteCmd writes a file on the daemon via Client.WriteFile.
 //
 // Content sources, in priority order:
 //   - --content "<string>"        inline literal
 //   - --from-file <local-path>    read from local disk
 //   - (default)                   read from stdin
-//
-// The handler accepts either `content` (raw string) or `content_b64`
-// (base64 for arbitrary bytes). We pick based on whether the bytes are
-// valid UTF-8 — same heuristic as exec / read_file so token usage stays
-// proportional to actual binary content.
 func newWriteCmd() *cobra.Command {
 	var content string
 	var fromFile string
@@ -62,8 +54,7 @@ func newWriteCmd() *cobra.Command {
 }
 
 // resolveWriteContent picks the content source per the priority order
-// documented on newWriteCmd. Returns the raw bytes; the encoding
-// (string vs base64) is decided later in runWrite.
+// documented on newWriteCmd. Returns the raw bytes.
 func resolveWriteContent(cmd *cobra.Command, content string, explicit bool, fromFile string) ([]byte, error) {
 	if explicit && fromFile != "" {
 		return nil, fmt.Errorf("--content and --from-file are mutually exclusive")
@@ -89,50 +80,25 @@ func runWrite(cmd *cobra.Command, path string, data []byte, mode uint32, opts cl
 	}
 	path = resolved
 
-	res, err := cliclient.Invoke(ctx, opts, func(ctx context.Context, c *cliclient.Client) (any, error) {
-		argsMap := map[string]any{"path": path}
-		if mode != 0 {
-			argsMap["mode"] = mode
-		}
-		// Prefer the raw `content` field for valid UTF-8 (cheaper on
-		// the wire and matches the F9 write_file ergonomics). Fall
-		// back to base64 for arbitrary bytes.
-		if utf8.Valid(data) {
-			argsMap["content"] = string(data)
-		} else {
-			argsMap["content_b64"] = base64.StdEncoding.EncodeToString(data)
-		}
-		argsJSON, _ := json.Marshal(argsMap)
-		return c.Router().WriteFileHandler(ctx, argsJSON)
+	res, err := cliclient.Invoke(ctx, opts, func(ctx context.Context, c *cliclient.Client) (cliclient.WriteFileResult, error) {
+		return c.WriteFile(ctx, cliclient.WriteFileRequest{
+			Path: path,
+			Data: data,
+			Mode: mode,
+		})
 	})
 	if err != nil {
 		return callError(err, false)
 	}
-	rmap, ok := res.(map[string]any)
-	if !ok {
-		return cliError("protocol_error", fmt.Sprintf("unexpected handler shape: %T", res), false)
-	}
-	if isErr, _ := rmap["isError"].(bool); isErr {
-		return toolResultError(rmap, false)
-	}
-
-	meta, _ := rmap["_meta"].(map[string]any)
-	var size int64
-	if s, ok := meta["size"].(int64); ok {
-		size = s
-	} else if s, ok := meta["size"].(float64); ok {
-		size = int64(s)
-	}
-	sha, _ := meta["sha256"].(string)
 
 	if g.json {
 		printJSON(cmd.OutOrStdout(), map[string]any{
 			"path":          path,
-			"bytes_written": size,
-			"sha256":        sha,
+			"bytes_written": res.Size,
+			"sha256":        res.Sha256,
 		})
 		return nil
 	}
-	fmt.Fprintf(cmd.OutOrStdout(), "wrote %d bytes to %s (sha256=%s)\n", size, path, sha)
+	fmt.Fprintf(cmd.OutOrStdout(), "wrote %d bytes to %s (sha256=%s)\n", res.Size, path, res.Sha256)
 	return nil
 }

@@ -14,8 +14,6 @@ import (
 	"github.com/pw0rld/agbridge/internal/config"
 )
 
-// TestStatLiveAgainstFixture seeds a file, stats it through the CLI
-// wrapper, and verifies the daemon-reported type + size are echoed.
 func TestStatLiveAgainstFixture(t *testing.T) {
 	tmpDir := t.TempDir()
 	path := filepath.Join(tmpDir, "data.bin")
@@ -28,8 +26,9 @@ func TestStatLiveAgainstFixture(t *testing.T) {
 		DefaultWorkingDir: tmpDir,
 	})
 	opts := env.newCLIOpts()
+	prev := g
 	g.timeout = 5 * time.Second
-	defer func() { g.timeout = 0 }()
+	defer func() { g = prev }()
 
 	var out bytes.Buffer
 	cmd := newStatCmd()

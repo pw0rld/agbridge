@@ -13,12 +13,8 @@ import (
 	"github.com/pw0rld/agbridge/internal/config"
 )
 
-// TestLsLiveAgainstFixture seeds a few entries in tmpDir, configures the
-// fake daemon's DefaultWorkingDir, and verifies `agbridge ls` returns
-// them in the human table.
 func TestLsLiveAgainstFixture(t *testing.T) {
 	tmpDir := t.TempDir()
-	// Two files and one subdir so the table has variety.
 	if err := os.WriteFile(filepath.Join(tmpDir, "a.txt"), []byte("hi"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -33,8 +29,9 @@ func TestLsLiveAgainstFixture(t *testing.T) {
 		DefaultWorkingDir: tmpDir,
 	})
 	opts := env.newCLIOpts()
+	prev := g
 	g.timeout = 5 * time.Second
-	defer func() { g.timeout = 0 }()
+	defer func() { g = prev }()
 
 	var out bytes.Buffer
 	cmd := newLsCmd()
@@ -51,9 +48,6 @@ func TestLsLiveAgainstFixture(t *testing.T) {
 	}
 }
 
-// TestLsRecursive exercises the client-side BFS walk with --recursive.
-// Only verifies the sub-directory is visited; deeper depth-cap behavior
-// is unit-tested implicitly by the BFS queue logic.
 func TestLsRecursive(t *testing.T) {
 	tmpDir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(tmpDir, "sub"), 0o755); err != nil {
@@ -67,8 +61,9 @@ func TestLsRecursive(t *testing.T) {
 		DefaultWorkingDir: tmpDir,
 	})
 	opts := env.newCLIOpts()
+	prev := g
 	g.timeout = 5 * time.Second
-	defer func() { g.timeout = 0 }()
+	defer func() { g = prev }()
 
 	var out bytes.Buffer
 	cmd := newLsCmd()
@@ -83,10 +78,6 @@ func TestLsRecursive(t *testing.T) {
 	}
 }
 
-// TestLsResolvesRelativeToCwd verifies a relative `ls sub` resolves
-// against the CLI's bootstrapped working directory (the fixture state
-// has an empty WorkingDir, so ensureWorkingDir bootstraps it from the
-// daemon's DefaultWorkingDir).
 func TestLsResolvesRelativeToCwd(t *testing.T) {
 	tmpDir := t.TempDir()
 	sub := filepath.Join(tmpDir, "sub")
@@ -101,11 +92,11 @@ func TestLsResolvesRelativeToCwd(t *testing.T) {
 		DefaultWorkingDir: tmpDir,
 	})
 	dir := writeFixtureState(t, env)
+	prev := g
 	g.stateDir = dir
-	defer func() { g.stateDir = "" }()
-	opts := env.newCLIOpts()
 	g.timeout = 5 * time.Second
-	defer func() { g.timeout = 0 }()
+	defer func() { g = prev }()
+	opts := env.newCLIOpts()
 
 	var out bytes.Buffer
 	cmd := newLsCmd()
