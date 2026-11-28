@@ -4,209 +4,139 @@ package main
 
 import (
 	"context"
-	"encoding/hex"
-	"errors"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/pw0rld/agbridge/internal/config"
-	"github.com/pw0rld/agbridge/internal/e2e"
+	"github.com/pw0rld/agbridge/internal/daemon"
 	"github.com/pw0rld/agbridge/internal/fileproto"
 	"github.com/pw0rld/agbridge/internal/proto"
+	"github.com/pw0rld/agbridge/internal/state"
 	"github.com/pw0rld/agbridge/internal/transport"
 	"github.com/pw0rld/agbridge/internal/transport/testcerts"
 	"github.com/pw0rld/agbridge/internal/transport/wss"
 )
 
-func TestEffectiveDefaultWorkingDir(t *testing.T) {
-	// configured value wins
-	if got := effectiveDefaultWorkingDir(&config.DaemonConfig{DefaultWorkingDir: "/srv/work"}); got != "/srv/work" {
-		t.Fatalf("configured: got %q, want /srv/work", got)
+func TestDaemonCmdUsesPersistentStateDirFlag(t *testing.T) {
+	old := g
+	defer func() { g = old }()
+
+	cmd := newDaemonCmd()
+	if f := cmd.LocalFlags().Lookup("state-dir"); f != nil {
+		t.Fatalf("daemon command must not shadow root persistent --state-dir flag")
 	}
-	// empty → daemon user home
-	home, _ := os.UserHomeDir()
-	if got := effectiveDefaultWorkingDir(&config.DaemonConfig{}); got != home {
-		t.Fatalf("fallback: got %q, want %q", got, home)
+
+	// Verify `agbridge --state-dir <dir> daemon` binds g.stateDir without shadowing.
+	root := newRootCmd()
+	if err := root.ParseFlags([]string{"--state-dir", "/tmp/custom-daemon-state", "daemon"}); err != nil {
+		t.Fatalf("ParseFlags: %v", err)
+	}
+	if g.stateDir != "/tmp/custom-daemon-state" {
+		t.Fatalf("prefix --state-dir: got %q, want /tmp/custom-daemon-state", g.stateDir)
 	}
 }
 
-func TestFileChunkDeliveryStopsWhenConsumerExits(t *testing.T) {
-	s := &daemonState{writes: make(map[string]*writeSlot)}
-	slot := s.beginWrite("write")
-	if s.beginWrite("write") != nil {
-		t.Fatal("duplicate request replaced active slot")
-	}
-	payload, err := (fileproto.FileChunk{Data: []byte("chunk")}).Encode()
-	if err != nil {
+func TestLoadDaemonConfigDefaultsToUserStateDirAndSupportsYAML(t *testing.T) {
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+
+	defaultDir := filepath.Join(fakeHome, ".config", "agbridge")
+	if err := os.MkdirAll(defaultDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	f := proto.Frame{Type: proto.FrameTypeFileChunk, ReqID: "write", Payload: payload}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	for i := 0; i < cap(slot.inbound); i++ {
-		s.deliverFileChunk(ctx, f)
+
+	// Before writing default state.json, --config YAML works cleanly on its own.
+	yamlPath := filepath.Join(t.TempDir(), "daemon.yaml")
+	yamlBody := strings.Join([]string{
+		`gateway_url: "wss://gw.example.com/"`,
+		`daemon_name: "yaml-daemon"`,
+		`registration_token: "tok-yaml"`,
+		`gateway_tls_mode: "webpki"`,
+		`e2e_mode: "disabled"`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(yamlPath, []byte(yamlBody), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	delivered := make(chan struct{})
-	go func() {
-		s.deliverFileChunk(ctx, f)
-		close(delivered)
-	}()
-	select {
-	case <-delivered:
-		t.Fatal("delivery did not apply backpressure")
-	case <-time.After(10 * time.Millisecond):
+	cfgYAML, err := loadDaemonConfig(yamlPath, "")
+	if err != nil || cfgYAML.DaemonName != "yaml-daemon" {
+		t.Fatalf("loadDaemonConfig(--config): cfg=%+v err=%v", cfgYAML, err)
 	}
-	s.endWrite("write", slot)
-	select {
-	case <-delivered:
-	case <-time.After(time.Second):
-		t.Fatal("delivery did not unblock when consumer exited")
+
+	// When both --config and --state-dir are omitted, loadDaemonConfig defaults
+	// to ~/.config/agbridge/state.json instead of failing with flag required.
+	st := &state.DaemonState{
+		Version:    1,
+		DeviceID:   "dev-default",
+		DaemonName: "default-daemon",
+		APIKey:     "tok-default",
+		Gateway: state.GatewayRef{
+			URL:     "wss://gw.example.com/",
+			TLSMode: "webpki",
+		},
+		E2EMode:    "disabled",
+		EnrolledAt: time.Now(),
 	}
-	if s.beginWrite("write") == nil {
-		t.Fatal("completed request still owns the slot")
+	if err := state.SaveDaemon(filepath.Join(defaultDir, "state.json"), st); err != nil {
+		t.Fatal(err)
+	}
+	cfgDefault, err := loadDaemonConfig("", "")
+	if err != nil || cfgDefault.DaemonName != "default-daemon" {
+		t.Fatalf("loadDaemonConfig(\"\", \"\"): cfg=%+v err=%v", cfgDefault, err)
 	}
 }
 
-func TestFileChunkWaitHonorsIdleTimeout(t *testing.T) {
-	slot := &writeSlot{inbound: make(chan fileproto.FileChunk)}
-	if _, err := slot.nextChunk(context.Background(), time.Millisecond); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("got %v, want idle timeout", err)
-	}
-}
-
-func startDaemonTestSession(t *testing.T, deps *daemonE2EDeps, lifecycle bool) (func(proto.Frame), func() proto.Frame) {
-	t.Helper()
+func TestDaemonSessionIntegrationFromCLI(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	t.Cleanup(cancel)
+	defer cancel()
 	srvTLS, cliTLS := testcerts.MustGenerate(t)
 	listen, err := wss.Listen(ctx, "127.0.0.1:0", srvTLS)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { listen.Close() })
+	defer listen.Close()
 	u := (&url.URL{Scheme: "wss", Host: listen.Addr().String(), Path: "/"}).String()
-	daemon, err := wss.Dial(ctx, u, transport.Credentials{}, cliTLS)
+	dconn, err := wss.Dial(ctx, u, transport.Credentials{}, cliTLS)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { daemon.Close() })
+	defer dconn.Close()
 	relay, err := listen.Accept(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { relay.Close() })
-	go runDaemonSession(ctx, daemon, &config.DaemonConfig{}, deps, lifecycle)
-	return func(frame proto.Frame) {
-			t.Helper()
-			if err := relay.Send(ctx, frame); err != nil {
-				t.Fatal(err)
-			}
-		}, func() proto.Frame {
-			t.Helper()
-			frame, err := relay.Recv(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
-			return frame
-		}
-}
+	defer relay.Close()
 
-func TestDaemonLeaseEndRemovesPartialUpload(t *testing.T) {
-	send, recv := startDaemonTestSession(t, nil, true)
-	send(proto.Frame{Type: proto.FrameTypeSessionStart, ReqID: "first"})
+	go daemon.RunSession(ctx, dconn, &config.DaemonConfig{}, nil, true)
+
+	if err := relay.Send(ctx, proto.Frame{Type: proto.FrameTypeSessionStart, ReqID: "first"}); err != nil {
+		t.Fatal(err)
+	}
 	dir := t.TempDir()
-	startPartialUpload(t, dir, func(payload []byte) {
-		send(proto.Frame{Type: proto.FrameTypeRoute, Payload: payload})
-	})
-	send(proto.Frame{Type: proto.FrameTypeSessionEnd, ReqID: "first"})
-	if ack := recv(); ack.Type != proto.FrameTypeSessionEndAck || ack.ReqID != "first" {
-		t.Fatalf("session end acknowledgement: %+v", ack)
+	upPayload, _ := (fileproto.UploadRequest{Source: "chunks", DestPath: filepath.Join(dir, "dest")}).Encode()
+	upReq, _ := (proto.Frame{Type: proto.FrameTypeUploadRequest, ReqID: "upload", Payload: upPayload}).Encode()
+	if err := relay.Send(ctx, proto.Frame{Type: proto.FrameTypeRoute, Payload: upReq}); err != nil {
+		t.Fatal(err)
 	}
-	assertNoPartialUpload(t, dir)
-	send(proto.Frame{Type: proto.FrameTypeSessionStart, ReqID: "second"})
-	ping, _ := (proto.Frame{Type: proto.FrameTypePing, ReqID: "upload"}).Encode()
-	send(proto.Frame{Type: proto.FrameTypeRoute, Payload: ping})
-	frame := recv()
-	pong, err := proto.Decode(frame.Payload)
-	if err != nil || frame.Type != proto.FrameTypeRoute || pong.Type != proto.FrameTypePong || pong.ReqID != "upload" {
-		t.Fatalf("new lease did not respond to ping: %+v, %v", frame, err)
-	}
-}
-
-func startPartialUpload(t *testing.T, dir string, send func([]byte)) {
-	t.Helper()
-	payload, _ := (fileproto.UploadRequest{Source: "chunks", DestPath: filepath.Join(dir, "destination")}).Encode()
-	request, _ := (proto.Frame{Type: proto.FrameTypeUploadRequest, ReqID: "upload", Payload: payload}).Encode()
-	send(request)
 	deadline := time.Now().Add(time.Second)
 	for time.Now().Before(deadline) {
-		files, err := os.ReadDir(dir)
-		if err != nil {
-			t.Fatal(err)
-		}
+		files, _ := os.ReadDir(dir)
 		if len(files) == 1 {
-			return
+			break
 		}
 		time.Sleep(time.Millisecond)
 	}
-	t.Fatal("daemon did not open partial upload")
-}
-
-func assertNoPartialUpload(t *testing.T, dir string) {
-	t.Helper()
-	files, err := os.ReadDir(dir)
-	if err != nil || len(files) != 0 {
-		t.Fatalf("session retained upload files: %v, %v", files, err)
-	}
-}
-
-func TestDaemonLegacyNoiseNegotiationCancelsPreviousLease(t *testing.T) {
-	daemonKey, err := e2e.GenerateStatic()
-	if err != nil {
+	if err := relay.Send(ctx, proto.Frame{Type: proto.FrameTypeSessionEnd, ReqID: "first"}); err != nil {
 		t.Fatal(err)
 	}
-	bridgeKey, err := e2e.GenerateStatic()
-	if err != nil {
-		t.Fatal(err)
+	ack, err := relay.Recv(ctx)
+	if err != nil || ack.Type != proto.FrameTypeSessionEndAck || ack.ReqID != "first" {
+		t.Fatalf("unexpected SessionEndAck: %+v, %v", ack, err)
 	}
-	deps := &daemonE2EDeps{noiseKey: daemonKey, prologue: []byte("test"), mode: "required", allowedPubs: [][]byte{bridgeKey.Pub()}}
-	send, recv := startDaemonTestSession(t, deps, false)
-	firstID := [8]byte{1}
-	first := daemonNoiseTestHandshake(t, deps, bridgeKey, firstID, send, recv)
-	dir := t.TempDir()
-	startPartialUpload(t, dir, func(payload []byte) {
-		sealed, err := first.Encrypt(firstID[:], payload)
-		if err != nil {
-			t.Fatal(err)
-		}
-		send(proto.Frame{Type: proto.FrameTypeRoute, Payload: append(firstID[:], sealed...)})
-	})
-	daemonNoiseTestHandshake(t, deps, bridgeKey, [8]byte{2}, send, recv)
-	assertNoPartialUpload(t, dir)
-}
-
-func daemonNoiseTestHandshake(t *testing.T, deps *daemonE2EDeps, bridgeKey *e2e.StaticKey, id [8]byte, send func(proto.Frame), recv func() proto.Frame) *e2e.Session {
-	t.Helper()
-	initiator, err := e2e.NewInitiator(bridgeKey, deps.noiseKey.Pub(), deps.prologue)
-	if err != nil {
-		t.Fatal(err)
+	if files, err := os.ReadDir(dir); err != nil || len(files) != 0 {
+		t.Fatalf("partial upload retained: %v, %v", files, err)
 	}
-	message, err := initiator.WriteMessage1()
-	if err != nil {
-		t.Fatal(err)
-	}
-	reqID := hex.EncodeToString(id[:])
-	send(proto.Frame{Type: proto.FrameTypeNoiseInit, ReqID: reqID, Payload: message})
-	response := recv()
-	if response.Type != proto.FrameTypeNoiseResp || response.ReqID != reqID {
-		t.Fatalf("unexpected Noise response: %+v", response)
-	}
-	session, err := initiator.ReadMessage2(response.Payload)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return session
 }

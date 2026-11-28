@@ -13,17 +13,14 @@ import (
 	"github.com/pw0rld/agbridge/internal/auth"
 	"github.com/pw0rld/agbridge/internal/cliclient"
 	"github.com/pw0rld/agbridge/internal/config"
+	"github.com/pw0rld/agbridge/internal/daemon"
 	"github.com/pw0rld/agbridge/internal/gateway"
 	"github.com/pw0rld/agbridge/internal/transport/testcerts"
 )
 
-// phase4Env is the shared gateway+fake-daemon harness for in-process CLI
-// integration tests. v0.0.2 deletes the MCP bridge — the bridge side of
-// the test harness is no longer needed because cli_*_test.go drives
-// cliclient.Invoke directly. setupPhase4 only wires up the gateway and a
-// fake daemon; per-test bridge dials happen inside cliclient.
-//
-// (The name "phase4Env" is historical — refactor in Phase 5 if useful.)
+// phase4Env is the shared gateway+daemon harness for in-process CLI
+// integration tests. setupPhase4 wires up the gateway and an in-process
+// daemon session; per-test bridge dials happen inside cliclient.
 type phase4Env struct {
 	ctx        context.Context
 	gatewayURL string
@@ -32,9 +29,7 @@ type phase4Env struct {
 
 // newCLIOpts builds a cliclient.Options pointing at this fixture's
 // gateway. E2E is disabled (matches setupPhase4); TLS uses the testcert
-// via direct TLSConfig injection (loadOpts() ignores TLSConfig because
-// state.json carries a cert pin — fixture tests skip loadOpts and call
-// runXxx() with opts inlined).
+// via direct TLSConfig injection.
 func (e *phase4Env) newCLIOpts() cliclient.Options {
 	return cliclient.Options{
 		GatewayURL: e.gatewayURL,
@@ -82,7 +77,7 @@ func setupPhase4(t *testing.T, dcfg *config.DaemonConfig) *phase4Env {
 	cfgCopy.GatewayURL = u
 	cfgCopy.DaemonName = "lab01"
 	cfgCopy.RegistrationToken = "daemon-tok-1"
-	dconn, lifecycle, err := daemonDialAndHandshake(ctx, &cfgCopy, cliCfg)
+	dconn, lifecycle, err := daemon.DialAndHandshake(ctx, &cfgCopy, cliCfg)
 	if err != nil {
 		t.Fatalf("daemon handshake: %v", err)
 	}
@@ -90,7 +85,10 @@ func setupPhase4(t *testing.T, dcfg *config.DaemonConfig) *phase4Env {
 		t.Fatal("daemon lifecycle negotiation failed")
 	}
 	t.Cleanup(func() { dconn.Close() })
-	go runDaemonSession(ctx, dconn, &cfgCopy, nil, lifecycle)
+	go daemon.RunSessionWithOptions(ctx, dconn, &cfgCopy, daemon.SessionOptions{
+		Lifecycle: lifecycle,
+		Version:   agbridgeVersion,
+	})
 
 	return &phase4Env{ctx: ctx, gatewayURL: u, cliCfg: cliCfg}
 }
