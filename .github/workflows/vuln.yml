@@ -13,9 +13,9 @@ jobs:
       contents: read
       issues: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: 'go.mod'
           cache: true
@@ -36,7 +36,11 @@ jobs:
         run: |
           DATE="$(date +%Y-%m-%d)"
           URL="${SERVER}/${REPO}/actions/runs/${RUN_ID}"
+          gh label create security --color d73a4a --description "Security vulnerability" --force 2>/dev/null || true
           gh issue create \
             --title "govulncheck: vulnerabilities detected ${DATE}" \
             --label security \
+            --body "Weekly govulncheck failed. Inspect the run log: ${URL}" \
+          || gh issue create \
+            --title "govulncheck: vulnerabilities detected ${DATE}" \
             --body "Weekly govulncheck failed. Inspect the run log: ${URL}"
