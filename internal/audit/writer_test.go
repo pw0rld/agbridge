@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -166,6 +167,9 @@ func TestRotationSizeAccountingAcrossOpen(t *testing.T) {
 }
 
 func TestOpenAndRotateCreate0600Perms(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX file mode bits are not enforced on Windows")
+	}
 	dir := t.TempDir()
 	p := filepath.Join(dir, "audit.jsonl")
 	w, err := OpenWith(p, Options{MaxBytes: 40, MaxBackups: 2})
@@ -198,6 +202,9 @@ func TestOpenAndRotateCreate0600Perms(t *testing.T) {
 }
 
 func TestRotateFailureSelfHealsOnNextAppend(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("renaming a directory with an open file handle is disallowed on Windows")
+	}
 	base := t.TempDir()
 	sub := filepath.Join(base, "logs")
 	if err := os.MkdirAll(sub, 0o700); err != nil {
