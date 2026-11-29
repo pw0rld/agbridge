@@ -78,13 +78,35 @@ type EnrollServer struct {
 }
 
 // SyncState replaces the in-memory GatewayState snapshot (e.g. after SIGHUP
-// reload) so revoked principals cannot be resurrected by later enrollments.
+// or state file reload) so revoked principals cannot be resurrected by later
+// enrollments.
 func (s *EnrollServer) SyncState(fresh *state.GatewayState) {
 	if fresh == nil {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.syncStateLocked(fresh)
+}
+
+// WithStateLock runs fn while holding s.mu so external config/state reloads
+// (reading gateway-state.json, syncing s.State, and replacing s.Live) serialize
+// cleanly with concurrent HandleEnroll requests and cannot overwrite a freshly
+// enrolled credential. Inside fn, pass the refreshed state to syncState rather
+// than calling SyncState directly.
+func (s *EnrollServer) WithStateLock(fn func(syncState func(*state.GatewayState)) error) error {
+	if s == nil {
+		return fn(func(*state.GatewayState) {})
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return fn(s.syncStateLocked)
+}
+
+func (s *EnrollServer) syncStateLocked(fresh *state.GatewayState) {
+	if fresh == nil {
+		return
+	}
 	cp := cloneGatewayState(fresh)
 	if s.State != nil {
 		*s.State = *cp
@@ -138,11 +160,11 @@ func (s *EnrollServer) HandleEnroll(w http.ResponseWriter, r *http.Request) {
 	defer s.mu.Unlock()
 
 	var (
-		resp           EnrollResponse
-		replaced       bool
-		enrolledRole   string
-		enrolledName   string
-		bridgeTargets  []string
+		resp          EnrollResponse
+		replaced      bool
+		enrolledRole  string
+		enrolledName  string
+		bridgeTargets []string
 	)
 
 	_, err = s.Tokens.ConsumeWithCheck(req.Token, func(tok *Token) error {

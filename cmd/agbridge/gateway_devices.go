@@ -109,10 +109,12 @@ func newGatewayRevokeCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "gateway-revoke",
 		Short: "Revoke an enrolled bridge or daemon",
-		Long: `Removes the named device from gateway-state.json. Send SIGHUP to the
-running gateway (kill -HUP <pid>) to drop active sessions for the
-revoked principal. If gateway-state.json does not yet exist or does not
-contain the name, the operator can also edit gateway.yaml directly.`,
+		Long: `Removes the named device from gateway-state.json. A running gateway
+automatically reloads gateway-state.json within ~1s and drops active
+sessions for the revoked principal (or send SIGHUP via kill -HUP <pid>
+to force an immediate reload). If gateway-state.json does not yet exist
+or does not contain the name, the operator can also edit gateway.yaml
+directly.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if name == "" {
 				return fmt.Errorf("--name required")
@@ -129,7 +131,7 @@ contain the name, the operator can also edit gateway.yaml directly.`,
 				return nil
 			}
 			fmt.Fprintf(cmd.OutOrStderr(), "Revoked %s from %s.\n", name, path)
-			fmt.Fprintln(cmd.OutOrStderr(), "Send SIGHUP to the running gateway to drop active sessions:")
+			fmt.Fprintln(cmd.OutOrStderr(), "A running gateway auto-reloads gateway-state.json within ~1s and drops active sessions (or send SIGHUP to force immediate reload):")
 			fmt.Fprintln(cmd.OutOrStderr(), "  pkill -HUP -f 'agbridge gateway'")
 			return nil
 		},
