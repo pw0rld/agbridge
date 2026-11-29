@@ -51,13 +51,13 @@ func TestBgRegistryLifecycleAndLogs(t *testing.T) {
 }
 
 func TestBgRegistryMaxRunningCap(t *testing.T) {
+	tmp := t.TempDir()
 	reg := NewBgRegistryWithOptions(BgRegistryOptions{
 		MaxRunning:  2,
 		MaxRetained: 16,
 	})
 	t.Cleanup(reg.KillAll)
 
-	tmp := t.TempDir()
 	bin, args := shellCommand("sleep 10", "ping -n 11 127.0.0.1 >nul")
 
 	r1 := reg.StartBg(bgproto.BgExecRequest{Cmd: bin, Args: args, Cwd: tmp}, true, []string{"PATH", "SystemRoot"})
@@ -129,6 +129,7 @@ func TestBgRegistryMaxRetainedCap(t *testing.T) {
 }
 
 func TestBgRegistryGCLoopEvictsExpiredAndKeepsRunning(t *testing.T) {
+	tmp := t.TempDir()
 	reg := NewBgRegistryWithOptions(BgRegistryOptions{
 		IdleGC:      25 * time.Millisecond,
 		MaxRunning:  8,
@@ -147,7 +148,6 @@ func TestBgRegistryGCLoopEvictsExpiredAndKeepsRunning(t *testing.T) {
 		<-loopDone
 	}()
 
-	tmp := t.TempDir()
 	shortBin, shortArgs := shellCommand("true", "exit /b 0")
 	longBin, longArgs := shellCommand("sleep 10", "ping -n 11 127.0.0.1 >nul")
 
@@ -170,8 +170,9 @@ func TestBgRegistryGCLoopEvictsExpiredAndKeepsRunning(t *testing.T) {
 }
 
 func TestBgRegistryKillAll(t *testing.T) {
-	reg := NewBgRegistry()
 	tmp := t.TempDir()
+	reg := NewBgRegistry()
+	t.Cleanup(reg.KillAll)
 	bin, args := shellCommand("sleep 10", "ping -n 11 127.0.0.1 >nul")
 
 	j1 := reg.StartBg(bgproto.BgExecRequest{Cmd: bin, Args: args, Cwd: tmp}, true, []string{"PATH", "SystemRoot"})
@@ -180,7 +181,15 @@ func TestBgRegistryKillAll(t *testing.T) {
 		t.Fatalf("StartBg failed: %+v / %+v", j1, j2)
 	}
 
+	// Give shell wrappers (e.g. cmd.exe /c) time to spawn child sleepers so
+	// KillAll exercises descendant process-tree termination as well.
+	time.Sleep(150 * time.Millisecond)
+
+	start := time.Now()
 	reg.KillAll()
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("KillAll took too long (%v), child processes may have leaked pipes", elapsed)
+	}
 
 	for _, id := range []string{j1.ProcessID, j2.ProcessID} {
 		st := reg.Status(bgproto.BgExecRequest{ProcessID: id})

@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -108,22 +109,34 @@ func ExecContext(ctx context.Context, req execproto.ExecRequest, execEnabled boo
 	return complete, nil
 }
 
+func envKeyNorm(k string) string {
+	if runtime.GOOS == "windows" {
+		return strings.ToUpper(k)
+	}
+	return k
+}
+
 func buildEnv(allow []string, extra map[string]string) ([]string, []string) {
 	allowed := make(map[string]struct{}, len(allow))
 	for _, k := range allow {
-		allowed[k] = struct{}{}
+		allowed[envKeyNorm(k)] = struct{}{}
 	}
 
 	merged := make(map[string]string, len(allow))
+	seenNorm := make(map[string]string, len(allow))
 	order := make([]string, 0, len(allow))
 	for _, kv := range osEnviron() {
 		if eq := strings.IndexByte(kv, '='); eq >= 0 {
 			k := kv[:eq]
-			if _, ok := allowed[k]; ok {
-				if _, seen := merged[k]; !seen {
+			nk := envKeyNorm(k)
+			if _, ok := allowed[nk]; ok {
+				if canon, seen := seenNorm[nk]; seen {
+					merged[canon] = kv[eq+1:]
+				} else {
+					seenNorm[nk] = k
 					order = append(order, k)
+					merged[k] = kv[eq+1:]
 				}
-				merged[k] = kv[eq+1:]
 			}
 		}
 	}
@@ -136,11 +149,15 @@ func buildEnv(allow []string, extra map[string]string) ([]string, []string) {
 
 	var dropped []string
 	for _, k := range extraKeys {
-		if _, ok := allowed[k]; ok {
-			if _, seen := merged[k]; !seen {
+		nk := envKeyNorm(k)
+		if _, ok := allowed[nk]; ok {
+			if canon, seen := seenNorm[nk]; seen {
+				merged[canon] = extra[k]
+			} else {
+				seenNorm[nk] = k
 				order = append(order, k)
+				merged[k] = extra[k]
 			}
-			merged[k] = extra[k]
 		} else {
 			dropped = append(dropped, k)
 		}

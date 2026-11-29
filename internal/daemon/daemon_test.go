@@ -541,7 +541,7 @@ func TestBgRegistrySurvivesReconnectAndKillsAllOnShutdown(t *testing.T) {
 			RegistrationToken: "tok",
 			E2EMode:           "disabled",
 			ExecEnabled:       true,
-			EnvAllowlist:      []string{"PATH"},
+			EnvAllowlist:      []string{"PATH", "SystemRoot"},
 		}, Options{
 			TLSConfig:    cliTLS,
 			BgRegistry:   bgReg,
