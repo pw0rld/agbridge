@@ -2,7 +2,7 @@ name: ci
 
 on:
   push:
-    branches: [main, 'feat/**']
+    branches: [main, 'feat/**', 'fix/**']
   pull_request:
   workflow_call:
 
@@ -11,11 +11,11 @@ jobs:
     name: vet + build + race test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.inputs.tag || github.ref }}
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: 'go.mod'
           cache: true
@@ -36,17 +36,23 @@ jobs:
     name: Windows CLI + installer
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.inputs.tag || github.ref }}
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: 'go.mod'
           cache: true
+      - name: go vet (Windows)
+        run: go vet ./...
       - name: build Windows CLI
         run: go build -o agbridge.exe ./cmd/agbridge
       - name: client commands, enrollment, encrypted RPC and file transfer
-        run: go test -count=1 ./cmd/agbridge -run 'Test(CLIPlatform|WindowsClient|ResolveRemotePath|BuildKnownDaemons|GlobalFlags|LoadOpts|ConfigUse|Targets)'
+        run: go test -count=1 ./cmd/agbridge -run 'Test(CLIPlatform|WindowsClient|ResolveRemotePath|BuildKnownDaemons|GlobalFlags|LoadOpts|ConfigUse|Targets|RootErrors|CallError|AIHelp|Enroll|Doctor|Status|Keygen|Logout|ConfigAllowBridge|IssueToken)'
+      - name: cross-platform internal packages
+        run: go test -count=1 ./internal/proto/... ./internal/errcode/... ./internal/handshake/... ./internal/e2e/... ./internal/auth/... ./internal/pki/... ./internal/config/... ./internal/audit/... ./internal/dialer/... ./internal/tools/... ./internal/daemon/... ./internal/cliclient/...
+      - name: concurrent client state updates
+        run: go test -count=1 ./internal/state -run '^(TestUpdateBridgePreservesConcurrentChanges|TestRoleDisambiguation|TestValidate)'
       - name: installer verification
         shell: powershell
         run: ./scripts/test-install.ps1 -Binary ./agbridge.exe

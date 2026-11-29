@@ -35,7 +35,7 @@ type DaemonRef struct {
 	Alias     string    `json:"alias,omitempty"`
 }
 
-// BridgeState lives on the laptop where the MCP client runs.
+// BridgeState lives on the CLI client host.
 type BridgeState struct {
 	Version             int                  `json:"version"`
 	DeviceID            string               `json:"device_id"`
@@ -46,8 +46,39 @@ type BridgeState struct {
 	E2EMode             string               `json:"e2e_mode"`
 	DefaultTarget       string               `json:"default_target"`
 	KnownDaemons        map[string]DaemonRef `json:"known_daemons"`
-	WorkingDir          string               `json:"working_dir,omitempty"`
+	WorkingDir          string               `json:"working_dir,omitempty"` // legacy, for the original default target
+	WorkingDirs         map[string]string    `json:"working_dirs,omitempty"`
 	EnrolledAt          time.Time            `json:"enrolled_at"`
+}
+
+// WorkingDirectory returns the saved directory for target. Legacy state
+// applies only to the default target recorded in that state.
+func (s *BridgeState) WorkingDirectory(target string) string {
+	if dir := s.WorkingDirs[target]; dir != "" {
+		return dir
+	}
+	if target == s.DefaultTarget {
+		return s.WorkingDir
+	}
+	return ""
+}
+
+// SetWorkingDirectory records a directory for a single daemon.
+func (s *BridgeState) SetWorkingDirectory(target, dir string) {
+	if s.WorkingDirs == nil {
+		s.WorkingDirs = make(map[string]string)
+	}
+	s.WorkingDirs[target] = dir
+}
+
+func (s *BridgeState) migrateWorkingDirectory() {
+	if s.WorkingDir == "" {
+		return
+	}
+	if s.DefaultTarget != "" && s.WorkingDirs[s.DefaultTarget] == "" {
+		s.SetWorkingDirectory(s.DefaultTarget, s.WorkingDir)
+	}
+	s.WorkingDir = ""
 }
 
 // DaemonState lives on the daemon host.

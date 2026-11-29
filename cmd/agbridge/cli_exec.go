@@ -1,19 +1,20 @@
 package main
 
 import (
+	"bytes"
 	"context"
-	"encoding/base64"
-	"encoding/json"
 	"fmt"
-	"path"
+	"math"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
 	"github.com/pw0rld/agbridge/internal/cliclient"
+	"github.com/pw0rld/agbridge/internal/execproto"
 )
 
-// newExecCmd runs a command remotely on the daemon via ExecHandler.
+// newExecCmd runs a command remotely on the daemon via Client.Exec.
 // Use `--` to separate agbridge flags from the remote command and its
 // own flags. Without `--`, the first positional is treated as the
 // remote cmd and any subsequent positionals as its args (cobra still
@@ -31,22 +32,31 @@ func newExecCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "exec [flags] -- <cmd> [args...]",
 		Short: "Run a command on the daemon",
-		Args:  cobra.MinimumNArgs(1),
+		Long: `Run a single non-interactive command on the target daemon.
+Use -- to separate agbridge flags from the remote command and its arguments.
+
+Exit status contract:
+  agbridge exec exits 0 locally whenever remote transport and execution
+  complete — it does NOT propagate a non-zero remote process exit code into
+  the local exit status. Callers that need to check whether the remote command
+  exited 0 MUST pass --json and inspect the "exitcode" field.
+
+Environment variables passed via --env KEY=VALUE are filtered against the
+daemon's env_allowlist; ignored variable names are reported on stderr (or in
+"dropped_env" under --json).`,
+		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			opts, err := loadOpts()
 			if err != nil {
-				printErrorJSON(cmd.ErrOrStderr(), "state_unreadable", err.Error(), false)
 				return err
 			}
 			remote, err := splitExecArgs(cmd, args)
 			if err != nil {
-				printErrorJSON(cmd.ErrOrStderr(), "bad_payload", err.Error(), false)
-				return err
+				return cliError("bad_payload", err.Error(), false)
 			}
 			envMap, err := parseEnvPairs(envArr)
 			if err != nil {
-				printErrorJSON(cmd.ErrOrStderr(), "bad_payload", err.Error(), false)
-				return err
+				return cliError("bad_payload", err.Error(), false)
 			}
 			return runExec(cmd, remote, cwd, envMap, execTimeout, opts)
 		},
@@ -94,116 +104,82 @@ func parseEnvPairs(pairs []string) (map[string]string, error) {
 	return out, nil
 }
 
+func execCallTimeout(cmd *cobra.Command, timeoutMs int) time.Duration {
+	// An explicit transport deadline applies to the whole call, including
+	// connection setup and any default working-directory lookup.
+	if cmd.Flags().Changed("timeout") || g.timeout != defaultCLITimeout {
+		return g.timeout
+	}
+	const connectionMargin = 10 * time.Second
+	execTimeout := (execproto.ExecRequest{TimeoutMs: timeoutMs}).Timeout()
+	if execTimeout > time.Duration(math.MaxInt64)-connectionMargin {
+		return time.Duration(math.MaxInt64)
+	}
+	return max(defaultCLITimeout, execTimeout+connectionMargin)
+}
+
 // runExec is the testable inner body. Tests inject opts.TLSConfig via
 // env.newCLIOpts().
 func runExec(cmd *cobra.Command, remote []string, cwd string, env map[string]string, timeoutMs int, opts cliclient.Options) error {
-	ctx, cancel := context.WithTimeout(cmd.Context(), g.timeout)
+	ctx, cancel := context.WithTimeout(cmd.Context(), execCallTimeout(cmd, timeoutMs))
 	defer cancel()
 
-	if cwd == "" {
-		wd, err := ensureWorkingDir(ctx, opts)
-		if err != nil {
-			printErrorJSON(cmd.ErrOrStderr(), "working_dir_unavailable", err.Error(), true)
-			return err
-		}
-		cwd = wd
-	} else if path.IsAbs(cwd) {
-		cwd = path.Clean(cwd)
-	} else {
-		resolved, err := resolveArg(ctx, opts, cwd)
-		if err != nil {
-			printErrorJSON(cmd.ErrOrStderr(), "working_dir_unavailable", err.Error(), true)
-			return err
-		}
-		cwd = resolved
-	}
-
-	res, err := cliclient.Invoke(ctx, opts, func(ctx context.Context, c *cliclient.Client) (any, error) {
-		argsMap := map[string]any{
-			"cmd":        remote[0],
-			"args":       remote[1:],
-			"timeout_ms": timeoutMs,
-			"cwd":        cwd,
-		}
-		if len(env) > 0 {
-			argsMap["env"] = env
-		}
-		argsJSON, _ := json.Marshal(argsMap)
-		return c.Router().ExecHandler(ctx, argsJSON)
-	})
+	cwd, err := resolveArg(ctx, opts, cwd)
 	if err != nil {
-		printErrorJSON(cmd.ErrOrStderr(), "network_lost", err.Error(), true)
 		return err
 	}
-	rmap, ok := res.(map[string]any)
-	if !ok {
-		printErrorJSON(cmd.ErrOrStderr(), "protocol_error", "unexpected handler shape", false)
-		return fmt.Errorf("unexpected handler shape: %T", res)
-	}
-	if isErr, _ := rmap["isError"].(bool); isErr {
-		code, message := toolErrorFields(rmap)
-		printErrorJSON(cmd.ErrOrStderr(), code, message, false)
-		return fmt.Errorf("%s: %s", code, message)
-	}
 
-	stdout, stderr, exitcode, durationMs := extractExecResult(rmap)
+	res, err := cliclient.Invoke(ctx, opts, func(ctx context.Context, c *cliclient.Client) (cliclient.ExecResult, error) {
+		return c.Exec(ctx, cliclient.ExecRequest{
+			Cmd:       remote[0],
+			Args:      remote[1:],
+			Cwd:       cwd,
+			Env:       env,
+			TimeoutMs: timeoutMs,
+		})
+	})
+	if err != nil {
+		return callError(err, false)
+	}
 
 	if g.json {
-		printJSON(cmd.OutOrStdout(), map[string]any{
-			"stdout":      stdout,
-			"stderr":      stderr,
-			"exitcode":    exitcode,
-			"duration_ms": durationMs,
-		})
+		out := map[string]any{
+			"stdout":      string(res.Stdout),
+			"stderr":      string(res.Stderr),
+			"exitcode":    res.ExitCode,
+			"duration_ms": res.DurationMs,
+			"truncated":   res.Truncated,
+		}
+		if len(res.DroppedEnv) > 0 {
+			out["dropped_env"] = res.DroppedEnv
+		}
+		printJSON(cmd.OutOrStdout(), out)
 		return nil
 	}
+
 	// Pass-through: stdout → cmd stdout, stderr → cmd stderr. We do
 	// NOT propagate the remote exitcode into the local exit status —
 	// callers that care should use --json.
-	if stdout != "" {
-		_, _ = cmd.OutOrStdout().Write([]byte(stdout))
+	if len(res.Stdout) > 0 {
+		_, _ = cmd.OutOrStdout().Write(res.Stdout)
 	}
-	if stderr != "" {
-		_, _ = cmd.ErrOrStderr().Write([]byte(stderr))
+	stderrNeedsNewline := false
+	if len(res.Stderr) > 0 {
+		_, _ = cmd.ErrOrStderr().Write(res.Stderr)
+		stderrNeedsNewline = !bytes.HasSuffix(res.Stderr, []byte("\n"))
+	}
+	if len(res.DroppedEnv) > 0 {
+		if stderrNeedsNewline {
+			fmt.Fprintln(cmd.ErrOrStderr())
+			stderrNeedsNewline = false
+		}
+		fmt.Fprintf(cmd.ErrOrStderr(), "agbridge: warning: ignored non-allowlisted --env variable(s): %s\n", strings.Join(res.DroppedEnv, ", "))
+	}
+	if res.Truncated {
+		if stderrNeedsNewline {
+			fmt.Fprintln(cmd.ErrOrStderr())
+		}
+		fmt.Fprintln(cmd.ErrOrStderr(), "agbridge: remote command output was truncated")
 	}
 	return nil
-}
-
-// extractExecResult pulls stdout/stderr (decoding _b64 fallbacks) plus
-// the exit metadata out of the ExecHandler envelope. Matches the F9
-// shape: text-only when UTF-8, base64 fallback when not.
-func extractExecResult(rmap map[string]any) (stdout, stderr string, exitcode, durationMs int64) {
-	meta, _ := rmap["_meta"].(map[string]any)
-	if meta == nil {
-		return "", "", 0, 0
-	}
-	if s, ok := meta["stdout"].(string); ok {
-		stdout = s
-	} else if b, ok := meta["stdout_b64"].(string); ok {
-		if dec, err := base64.StdEncoding.DecodeString(b); err == nil {
-			stdout = string(dec)
-		}
-	}
-	if s, ok := meta["stderr"].(string); ok {
-		stderr = s
-	} else if b, ok := meta["stderr_b64"].(string); ok {
-		if dec, err := base64.StdEncoding.DecodeString(b); err == nil {
-			stderr = string(dec)
-		}
-	}
-	if v, ok := meta["exitcode"].(int64); ok {
-		exitcode = v
-	} else if v, ok := meta["exitcode"].(float64); ok {
-		exitcode = int64(v)
-	} else if v, ok := meta["exitcode"].(int); ok {
-		exitcode = int64(v)
-	}
-	if v, ok := meta["duration_ms"].(int64); ok {
-		durationMs = v
-	} else if v, ok := meta["duration_ms"].(float64); ok {
-		durationMs = int64(v)
-	} else if v, ok := meta["duration_ms"].(int); ok {
-		durationMs = int64(v)
-	}
-	return stdout, stderr, exitcode, durationMs
 }

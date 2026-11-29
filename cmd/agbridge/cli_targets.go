@@ -18,8 +18,7 @@ func newTargetsCmd() *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			st, err := state.LoadBridge(stateJSONPath(g.stateDir))
 			if err != nil {
-				printErrorJSON(cmd.ErrOrStderr(), "state_unreadable", err.Error(), false)
-				return err
+				return cliError("state_unreadable", err.Error(), false)
 			}
 			if g.json {
 				out := []map[string]any{}

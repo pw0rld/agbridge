@@ -9,9 +9,9 @@ Work tracked outside the issue tracker. Priorities:
 ## v0.0.2 — CLI-first
 
 - Replace MCP stdio bridge with one-shot CLI surface
-- 14 commands: `status` / `targets` / `config use` / `caps` / `ai-help` /
-  `ls` / `cat` / `stat` / `grep` / `write` / `edit` / `exec` / `put` /
-  `get`
+- 16 commands: `status` / `targets` / `config use` / `caps` / `ai-help` /
+  `cd` / `pwd` / `ls` / `cat` / `stat` / `grep` / `write` / `edit` /
+  `exec` / `put` / `get`
 - Stable error model: exit `0/1` + single-line JSON on stderr
   (`{code, message, retry_safe}`)
 - `--json` output with top-level `_schema:1` for forward compat

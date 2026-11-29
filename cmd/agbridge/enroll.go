@@ -3,19 +3,22 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"crypto/tls"
-	"encoding/hex"
+	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -30,33 +33,40 @@ func newEnrollCmd() *cobra.Command {
 	var (
 		gatewayURL  string
 		token       string
-		stateDir    string
 		tlsMode     string
 		serviceUser string
 		noService   bool
-		emitJSON    bool
 	)
 	cmd := &cobra.Command{
 		Use:   "enroll",
 		Short: "Enroll this device with a gateway using a one-shot token",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if gatewayURL == "" || token == "" {
-				return fmt.Errorf("--gateway and --token both required")
+				return cliError("bad_payload", "--gateway and --token both required", false)
 			}
+			timeout := g.timeout
+			if timeout <= 0 {
+				timeout = defaultCLITimeout
+			}
+			baseCtx := cmd.Context()
+			if baseCtx == nil {
+				baseCtx = context.Background()
+			}
+			ctx, cancel := context.WithTimeout(baseCtx, timeout)
+			defer cancel()
+
 			// Leave stateDir empty when not given; runEnroll defaults it
 			// once the role + service user are known (a root-installed
 			// daemon service defaults its state under the service user's
 			// home, not root's).
-			return runEnroll(cmd.Context(), gatewayURL, token, stateDir, tlsMode, serviceUser, !noService, emitJSON, cmd.OutOrStderr(), cmd.OutOrStdout())
+			return runEnroll(ctx, gatewayURL, token, g.stateDir, tlsMode, serviceUser, !noService, g.json, cmd.ErrOrStderr(), cmd.OutOrStdout())
 		},
 	}
 	cmd.Flags().StringVar(&gatewayURL, "gateway", "", "gateway URL (e.g. wss://gw.example.com/)")
 	cmd.Flags().StringVar(&token, "token", "", "enrollment token (et_…)")
-	cmd.Flags().StringVar(&stateDir, "state-dir", "", "where to write state.json + keys (default ~/.config/agbridge/)")
 	cmd.Flags().StringVar(&tlsMode, "tls-mode", "pin", "gateway TLS mode: pin (origin cert pin) or webpki (system CA, Cloudflare-compatible)")
 	cmd.Flags().StringVar(&serviceUser, "service-user", "", "daemon-only, root install: OS user the daemon service runs as (default: auto-detect a non-root account)")
 	cmd.Flags().BoolVar(&noService, "no-start-service", false, "daemon-only: skip installing/starting the systemd service")
-	cmd.Flags().BoolVar(&emitJSON, "json", false, "emit machine-readable JSON result")
 	return cmd
 }
 
@@ -68,6 +78,7 @@ type enrollStep struct {
 }
 
 type enrollOutcome struct {
+	Schema       int          `json:"_schema"`
 	OK           bool         `json:"ok"`
 	Stage        string       `json:"stage,omitempty"` // failed stage name (only when !OK)
 	Error        string       `json:"error,omitempty"`
@@ -82,8 +93,216 @@ type enrollOutcome struct {
 	Steps        []enrollStep `json:"steps"`
 }
 
+type gatewayEndpoint struct {
+	hostname   string
+	port       string
+	dialAddr   string
+	healthzURL string
+	enrollURL  string
+}
+
+func parseGatewayEndpoint(gwURL string) (gatewayEndpoint, error) {
+	u, err := url.Parse(gwURL)
+	if err != nil {
+		return gatewayEndpoint{}, fmt.Errorf("invalid --gateway: %w", err)
+	}
+	if u.Host == "" || u.Hostname() == "" {
+		return gatewayEndpoint{}, errors.New("missing gateway host in URL")
+	}
+	hostname := u.Hostname()
+	port := u.Port()
+	if port == "" {
+		port = "443"
+	}
+	dialAddr := net.JoinHostPort(hostname, port)
+	return gatewayEndpoint{
+		hostname:   hostname,
+		port:       port,
+		dialAddr:   dialAddr,
+		healthzURL: buildGatewayHTTPURL(u, dialAddr, "/healthz"),
+		enrollURL:  buildGatewayHTTPURL(u, dialAddr, "/v1/enroll"),
+	}, nil
+}
+
+func buildGatewayHTTPURL(u *url.URL, hostPort, relPath string) string {
+	base := strings.TrimSuffix(u.Path, "/")
+	joined := path.Join("/", base, strings.TrimPrefix(relPath, "/"))
+	out := &url.URL{
+		Scheme: "https",
+		Host:   hostPort,
+		Path:   joined,
+	}
+	return out.String()
+}
+
+// probeGatewayHTTPS executes the 5 diagnostic stages (dns_resolve, tcp_connect,
+// tls_handshake, cert_pin, http_reachable) using a real HTTPS GET to /healthz
+// so the gateway never logs spurious `http: TLS handshake error: EOF` lines.
+func probeGatewayHTTPS(
+	ctx context.Context,
+	ep gatewayEndpoint,
+	tlsMode string,
+	expectedPin string,
+	report func(stage string, ok bool, msg string, dur time.Duration),
+) (pin string, failedStage string, err error) {
+	// Stage 1: DNS resolution
+	t0 := time.Now()
+	dnsAddrs, err := net.DefaultResolver.LookupHost(ctx, ep.hostname)
+	if err != nil {
+		report("dns_resolve", false, err.Error(), time.Since(t0))
+		return "", "dns_resolve", err
+	}
+	report("dns_resolve", true, fmt.Sprintf("%d address(es)", len(dnsAddrs)), time.Since(t0))
+
+	tlsCfg, err := auth.EnrollTLSConfig(tlsMode)
+	if err != nil {
+		report("tls_handshake", false, err.Error(), 0)
+		return "", "tls_handshake", err
+	}
+
+	var (
+		mu           sync.Mutex
+		tcpConnected bool
+		tcpDur       time.Duration
+		tlsStart     time.Time
+		tlsDone      bool
+		tlsDur       time.Duration
+		tlsErr       error
+		peerCerts    []*x509.Certificate
+	)
+
+	tr := &http.Transport{
+		TLSClientConfig:   tlsCfg.Clone(),
+		DisableKeepAlives: true,
+		DialContext: func(dctx context.Context, network, _ string) (net.Conn, error) {
+			start := time.Now()
+			c, derr := (&net.Dialer{}).DialContext(dctx, network, ep.dialAddr)
+			dur := time.Since(start)
+			mu.Lock()
+			tcpDur = dur
+			tcpConnected = derr == nil
+			mu.Unlock()
+			return c, derr
+		},
+	}
+	defer tr.CloseIdleConnections()
+
+	trace := &httptrace.ClientTrace{
+		TLSHandshakeStart: func() {
+			mu.Lock()
+			tlsStart = time.Now()
+			mu.Unlock()
+		},
+		TLSHandshakeDone: func(cs tls.ConnectionState, herr error) {
+			mu.Lock()
+			if !tlsStart.IsZero() {
+				tlsDur = time.Since(tlsStart)
+			}
+			tlsErr = herr
+			if herr == nil {
+				tlsDone = true
+				peerCerts = cs.PeerCertificates
+			}
+			mu.Unlock()
+		},
+	}
+
+	httpStart := time.Now()
+	req, err := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, trace), http.MethodGet, ep.healthzURL, nil)
+	if err != nil {
+		report("http_reachable", false, err.Error(), 0)
+		return "", "http_reachable", err
+	}
+	cl := &http.Client{
+		Transport: tr,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, doErr := cl.Do(req)
+	totalDur := time.Since(httpStart)
+	if resp != nil {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		mu.Lock()
+		if len(peerCerts) == 0 && resp.TLS != nil {
+			peerCerts = resp.TLS.PeerCertificates
+		}
+		mu.Unlock()
+	}
+
+	mu.Lock()
+	gotTCP := tcpConnected
+	gotTCPDur := tcpDur
+	gotTLS := tlsDone
+	gotTLSDur := tlsDur
+	gotTLSErr := tlsErr
+	certs := peerCerts
+	mu.Unlock()
+
+	// Stage 2: TCP connect
+	if !gotTCP {
+		report("tcp_connect", false, doErr.Error(), gotTCPDur)
+		return "", "tcp_connect", doErr
+	}
+	report("tcp_connect", true, "", gotTCPDur)
+
+	// Stage 3: TLS handshake
+	if !gotTLS {
+		terr := gotTLSErr
+		if terr == nil {
+			terr = doErr
+		}
+		report("tls_handshake", false, terr.Error(), gotTLSDur)
+		return "", "tls_handshake", terr
+	}
+	if len(certs) == 0 {
+		noCertErr := errors.New("no peer cert")
+		report("tls_handshake", false, noCertErr.Error(), gotTLSDur)
+		return "", "tls_handshake", noCertErr
+	}
+	report("tls_handshake", true, fmt.Sprintf("TLS 1.3 OK (%s)", tlsMode), gotTLSDur)
+
+	// Stage 4: Certificate pin
+	pinStart := time.Now()
+	pin = auth.CertFingerprintSHA256(certs[0].Raw)
+	if tlsMode == auth.GatewayTLSModePin && expectedPin != "" && pin != expectedPin {
+		report("cert_pin", false, fmt.Sprintf("local=%s pinned=%s", pin, expectedPin), time.Since(pinStart))
+		return "", "cert_pin", errors.New("cert pin mismatch — possible MITM or legitimate rotation; re-enroll to update")
+	}
+	if tlsMode == auth.GatewayTLSModeWebPKI {
+		report("cert_pin", true, fmt.Sprintf("%s (diagnostic only; webpki mode)", pin), time.Since(pinStart))
+	} else {
+		report("cert_pin", true, pin, time.Since(pinStart))
+	}
+
+	// Stage 5: HTTP reachability (any valid HTTP response status — including 200 or 404 on older gateways — proves HTTPS reachability)
+	httpDur := totalDur - gotTCPDur - gotTLSDur
+	if httpDur < 0 {
+		httpDur = 0
+	}
+	if doErr != nil {
+		report("http_reachable", false, doErr.Error(), httpDur)
+		return "", "http_reachable", doErr
+	}
+	report("http_reachable", true, fmt.Sprintf("HTTP %d", resp.StatusCode), httpDur)
+	return pin, "", nil
+}
+
 func runEnroll(ctx context.Context, gwURL, tokenStr, stateDir, tlsMode, serviceUser string, startService bool, emitJSON bool, stderr, stdout io.Writer) error {
-	outcome := enrollOutcome{}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, defaultCLITimeout)
+		defer cancel()
+	}
+
+	outcome := enrollOutcome{
+		Schema: schemaVersion,
+		Steps:  []enrollStep{},
+	}
 
 	report := func(stage string, ok bool, msg string, dur time.Duration) {
 		outcome.Steps = append(outcome.Steps, enrollStep{
@@ -103,10 +322,12 @@ func runEnroll(ctx context.Context, gwURL, tokenStr, stateDir, tlsMode, serviceU
 	fail := func(stage string, err error) error {
 		outcome.Stage = stage
 		outcome.Error = err.Error()
+		wrapped := cliError(stage, fmt.Sprintf("%s: %v", stage, err), false)
 		if emitJSON {
 			_ = json.NewEncoder(stdout).Encode(outcome)
+			return markAlreadyReported(wrapped)
 		}
-		return fmt.Errorf("%s: %w", stage, err)
+		return wrapped
 	}
 
 	tlsMode, err := auth.NormalizeGatewayTLSMode(tlsMode)
@@ -114,84 +335,15 @@ func runEnroll(ctx context.Context, gwURL, tokenStr, stateDir, tlsMode, serviceU
 		return fail("tls_mode", err)
 	}
 
-	u, err := url.Parse(gwURL)
-	if err != nil || u.Host == "" {
-		return fail("url_parse", fmt.Errorf("invalid --gateway: %v", err))
-	}
-	host := u.Host
-	if !strings.Contains(host, ":") {
-		host = host + ":443"
+	ep, err := parseGatewayEndpoint(gwURL)
+	if err != nil {
+		return fail("url_parse", err)
 	}
 
-	// Stage 1: DNS
-	t0 := time.Now()
-	dnsAddrs, err := net.DefaultResolver.LookupHost(ctx, hostnameOnly(host))
+	pin, failedStage, err := probeGatewayHTTPS(ctx, ep, tlsMode, "", report)
 	if err != nil {
-		report("dns_resolve", false, err.Error(), time.Since(t0))
-		return fail("dns_resolve", err)
+		return fail(failedStage, err)
 	}
-	report("dns_resolve", true, fmt.Sprintf("%d address(es)", len(dnsAddrs)), time.Since(t0))
-
-	// Stage 2: TCP connect
-	t0 = time.Now()
-	conn, err := net.DialTimeout("tcp", host, 10*time.Second)
-	if err != nil {
-		report("tcp_connect", false, err.Error(), time.Since(t0))
-		return fail("tcp_connect", err)
-	}
-	_ = conn.Close()
-	report("tcp_connect", true, "", time.Since(t0))
-
-	// Stage 3: TLS handshake + capture peer cert
-	t0 = time.Now()
-	tlsCfg, err := auth.EnrollTLSConfig(tlsMode)
-	if err != nil {
-		report("tls_handshake", false, err.Error(), time.Since(t0))
-		return fail("tls_handshake", err)
-	}
-	tlsConn, err := tls.Dial("tcp", host, tlsCfg)
-	if err != nil {
-		report("tls_handshake", false, err.Error(), time.Since(t0))
-		return fail("tls_handshake", err)
-	}
-	certs := tlsConn.ConnectionState().PeerCertificates
-	_ = tlsConn.Close()
-	if len(certs) == 0 {
-		report("tls_handshake", false, "no peer cert", time.Since(t0))
-		return fail("tls_handshake", fmt.Errorf("no peer cert"))
-	}
-	report("tls_handshake", true, fmt.Sprintf("TLS 1.3 OK (%s)", tlsMode), time.Since(t0))
-
-	// Stage 4: cert pin (computed locally; the gateway returns its
-	// authoritative pin in the enroll response — we compare in stage 7.)
-	t0 = time.Now()
-	pinBytes := sha256.Sum256(certs[0].Raw)
-	pin := "sha256:" + hex.EncodeToString(pinBytes[:])
-	if tlsMode == auth.GatewayTLSModeWebPKI {
-		report("cert_pin", true, fmt.Sprintf("%s (diagnostic only; webpki mode)", pin), time.Since(t0))
-	} else {
-		report("cert_pin", true, pin, time.Since(t0))
-	}
-
-	// Stage 5: HTTP reachability — POST empty body, expect 400 (handler
-	// is wired) rather than 404 (handler missing).
-	t0 = time.Now()
-	httpsURL := "https://" + host + "/v1/enroll"
-	cl := &http.Client{
-		Transport: &http.Transport{TLSClientConfig: tlsCfg.Clone()},
-		Timeout:   5 * time.Second,
-	}
-	probeResp, err := cl.Post(httpsURL, "application/json", bytes.NewReader([]byte("{}")))
-	if err != nil {
-		report("http_reachable", false, err.Error(), time.Since(t0))
-		return fail("http_reachable", err)
-	}
-	_ = probeResp.Body.Close()
-	if probeResp.StatusCode != http.StatusBadRequest && probeResp.StatusCode != http.StatusUnauthorized {
-		report("http_reachable", false, fmt.Sprintf("status %d (expected 400/401)", probeResp.StatusCode), time.Since(t0))
-		return fail("http_reachable", fmt.Errorf("status %d", probeResp.StatusCode))
-	}
-	report("http_reachable", true, "", time.Since(t0))
 
 	// Generate device noise keypair locally.
 	devKey, err := e2e.GenerateStatic()
@@ -199,13 +351,48 @@ func runEnroll(ctx context.Context, gwURL, tokenStr, stateDir, tlsMode, serviceU
 		return fail("noise_keygen", err)
 	}
 
-	// Stage 6: token exchange
-	t0 = time.Now()
+	// Stage 6: token exchange — CRITICAL (S-1): in pin mode, bind the HTTPS
+	// client's TLS handshake to the exact certificate pin observed in Stage 4
+	// BEFORE transmitting the secret one-shot token over the network.
+	t0 := time.Now()
+	pinnedTLS, err := auth.EnrollTLSConfig(tlsMode)
+	if err != nil {
+		report("token_exchange", false, err.Error(), time.Since(t0))
+		return fail("token_exchange", err)
+	}
+	if tlsMode == auth.GatewayTLSModePin {
+		if err := auth.AttachCertPin(pinnedTLS, pin); err != nil {
+			report("token_exchange", false, err.Error(), time.Since(t0))
+			return fail("token_exchange", err)
+		}
+	}
+	enrollTr := &http.Transport{
+		TLSClientConfig:   pinnedTLS,
+		DisableKeepAlives: true,
+		DialContext: func(dctx context.Context, network, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(dctx, network, ep.dialAddr)
+		},
+	}
+	defer enrollTr.CloseIdleConnections()
+	enrollClient := &http.Client{
+		Transport: enrollTr,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
 	reqBody, _ := json.Marshal(gateway.EnrollRequest{
 		Token:           tokenStr,
 		DevicePubkeyB64: devKey.PubBase64(),
 	})
-	resp, err := cl.Post(httpsURL, "application/json", bytes.NewReader(reqBody))
+	postReq, err := http.NewRequestWithContext(ctx, http.MethodPost, ep.enrollURL, bytes.NewReader(reqBody))
+	if err != nil {
+		report("token_exchange", false, err.Error(), time.Since(t0))
+		return fail("token_exchange", err)
+	}
+	postReq.Header.Set("Content-Type", "application/json")
+
+	resp, err := enrollClient.Do(postReq)
 	if err != nil {
 		report("token_exchange", false, err.Error(), time.Since(t0))
 		return fail("token_exchange", err)
@@ -223,15 +410,13 @@ func runEnroll(ctx context.Context, gwURL, tokenStr, stateDir, tlsMode, serviceU
 		report("token_exchange", false, err.Error(), time.Since(t0))
 		return fail("token_exchange", err)
 	}
-	// Cross-check the gateway-supplied pin against what we saw on the
-	// wire. They MUST match — otherwise we are talking to two different
-	// TLS terminators (MITM).
+	// Defense-in-depth cross-check of gateway-reported pin against pinned TLS cert.
 	if tlsMode == auth.GatewayTLSModePin && enrollResp.CertPin != pin {
 		report("token_exchange", false, fmt.Sprintf("pin mismatch: local=%s remote=%s", pin, enrollResp.CertPin), time.Since(t0))
 		return fail("token_exchange", fmt.Errorf("cert pin mismatch"))
 	}
 	role := "bridge"
-	if enrollResp.TargetDaemon == "" {
+	if enrollResp.TargetDaemon == "" && len(enrollResp.Targets) == 0 {
 		role = "daemon"
 	}
 	if runtime.GOOS == "windows" && role == "daemon" {
@@ -246,8 +431,11 @@ func runEnroll(ctx context.Context, gwURL, tokenStr, stateDir, tlsMode, serviceU
 	stateDirExplicit := stateDir != ""
 	var svcPlan daemonServicePlan
 	var svcPlanErr error
-	if role == "daemon" && startService {
+	if role == "daemon" && (startService || serviceUser != "") {
 		svcPlan, svcPlanErr = planDaemonService(os.Geteuid(), serviceUser, stateDir, stateDirExplicit, osUserLookup{})
+		if svcPlanErr != nil && serviceUser != "" && !startService {
+			return fail("service_user", svcPlanErr)
+		}
 		if svcPlanErr == nil && svcPlan.StateDir != "" {
 			stateDir = svcPlan.StateDir
 		}
@@ -256,17 +444,33 @@ func runEnroll(ctx context.Context, gwURL, tokenStr, stateDir, tlsMode, serviceU
 		stateDir = defaultStateDir()
 	}
 
-	// Stage 7: save state.json + key file
+	// Stage 7: save state.json + key file (with full no-symlink validation across all components)
 	t0 = time.Now()
-	if svcPlan.System && svcPlan.User != nil {
-		if err := ensureNoSymlinkBelowHome(stateDir, svcPlan.User.Home); err != nil {
-			return fmt.Errorf("enroll: unsafe state dir: %w", err)
+	if svcPlan.System || os.Geteuid() == 0 {
+		if err := ensureNoSymlinkPath(stateDir); err != nil {
+			report("save_state", false, err.Error(), time.Since(t0))
+			return fail("save_state", fmt.Errorf("unsafe state dir: %w", err))
+		}
+		if err := mkdirAllNoSymlink(stateDir, 0o700); err != nil {
+			report("save_state", false, err.Error(), time.Since(t0))
+			return fail("save_state", err)
+		}
+	} else {
+		if fi, lerr := os.Lstat(stateDir); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+			err := fmt.Errorf("refusing to use symlinked state dir %q", stateDir)
+			report("save_state", false, err.Error(), time.Since(t0))
+			return fail("save_state", err)
+		}
+		if err := os.MkdirAll(stateDir, 0o700); err != nil {
+			report("save_state", false, err.Error(), time.Since(t0))
+			return fail("save_state", err)
 		}
 	}
-	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+	if err := ensureNoSymlinkTree(stateDir); err != nil {
 		report("save_state", false, err.Error(), time.Since(t0))
 		return fail("save_state", err)
 	}
+
 	keyPath := filepath.Join(stateDir, role+"_noise.key")
 	if err := devKey.Save(keyPath); err != nil {
 		report("save_state", false, err.Error(), time.Since(t0))
@@ -313,6 +517,12 @@ func runEnroll(ctx context.Context, gwURL, tokenStr, stateDir, tlsMode, serviceU
 			report("save_state", false, err.Error(), time.Since(t0))
 			return fail("save_state", err)
 		}
+		if svcPlan.System && svcPlan.User != nil {
+			if err := chownStateTree(stateDir, svcPlan.User); err != nil {
+				report("save_state", false, err.Error(), time.Since(t0))
+				return fail("save_state", fmt.Errorf("chown %s to %s: %w", stateDir, svcPlan.User.Name, err))
+			}
+		}
 	}
 	report("save_state", true, statePath, time.Since(t0))
 
@@ -340,9 +550,10 @@ func runEnroll(ctx context.Context, gwURL, tokenStr, stateDir, tlsMode, serviceU
 		return json.NewEncoder(stdout).Encode(outcome)
 	}
 	if role == "bridge" {
+		_, defTarget := buildKnownDaemons(enrollResp)
 		fmt.Fprintf(stdout, "✓ Enrolled as bridge %q\n", enrollResp.Name)
 		fmt.Fprintf(stdout, "✓ Gateway: %s\n", gwURL)
-		fmt.Fprintf(stdout, "✓ Default target: %s\n", enrollResp.TargetDaemon)
+		fmt.Fprintf(stdout, "✓ Default target: %s\n", defTarget)
 		fmt.Fprintf(stdout, "✓ Config written to: %s\n\n", statePath)
 		fmt.Fprintln(stdout, "Next: try `agbridge status` to verify the connection.")
 		fmt.Fprintln(stdout, "Then `agbridge ai-help` for the AI usage cheat sheet.")
@@ -374,13 +585,6 @@ func defaultStateDir() string {
 		return filepath.Join(home, ".config", "agbridge")
 	}
 	return "."
-}
-
-func hostnameOnly(addr string) string {
-	if i := strings.LastIndex(addr, ":"); i >= 0 {
-		return addr[:i]
-	}
-	return addr
 }
 
 // buildKnownDaemons turns an enroll response into the local KnownDaemons

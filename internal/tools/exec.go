@@ -1,5 +1,4 @@
 // Package tools holds the daemon-side implementations of MCP tools.
-// Phase 3 ships only `exec`.
 package tools
 
 import (
@@ -8,15 +7,16 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"runtime"
+	"sort"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/pw0rld/agbridge/internal/execproto"
 )
 
-// MaxBytesPerStream caps stdout / stderr per request. Phase 4 will raise to 10 MB.
+// MaxBytesPerStream caps each subprocess output stream per request.
 const MaxBytesPerStream = 1 << 20 // 1 MB
 
 // ErrExecDisabled is returned when the daemon's exec capability is off.
@@ -28,41 +28,35 @@ type OnChunk func(execproto.ExecChunk)
 // osEnviron is a seam for tests; defaults to os.Environ.
 var osEnviron = os.Environ
 
-// Exec runs req and streams chunks via onChunk. execEnabled is the daemon's
-// exec capability switch: when false, exec is refused outright (the cwd is no
-// longer a sandbox gate — once exec is on, the bound is the daemon's OS user
-// + env allowlist). envAllowlist lists environment variable names whose
-// current-process value is forwarded to the subprocess; everything else is
-// dropped.
+// Exec runs req and streams chunks via onChunk.
 func Exec(ctx context.Context, req execproto.ExecRequest, execEnabled bool, envAllowlist []string, onChunk OnChunk) (execproto.ExecComplete, error) {
+	return ExecContext(ctx, req, execEnabled, envAllowlist, onChunk)
+}
+
+// ExecContext runs req and streams chunks via onChunk. execEnabled is the
+// daemon's exec capability switch: when false, exec is refused outright.
+// envAllowlist lists environment variable names allowed into the subprocess;
+// keys in req.Env outside envAllowlist are rejected and reported sorted in
+// ExecComplete.DroppedEnv.
+func ExecContext(ctx context.Context, req execproto.ExecRequest, execEnabled bool, envAllowlist []string, onChunk OnChunk) (execproto.ExecComplete, error) {
 	if !execEnabled {
 		return execproto.ExecComplete{}, ErrExecDisabled
 	}
-	timeout := time.Duration(req.TimeoutMs) * time.Millisecond
-	if timeout <= 0 {
-		timeout = 5 * time.Minute
-	}
-	cctx, cancel := context.WithTimeout(ctx, timeout)
+	cctx, cancel := context.WithTimeout(ctx, req.Timeout())
 	defer cancel()
 
+	env, dropped := buildEnv(envAllowlist, req.Env)
 	cmd := exec.CommandContext(cctx, req.Cmd, req.Args...)
 	cmd.Dir = req.Cwd
-	cmd.Env = buildEnv(envAllowlist, req.Env)
-	// Put the subprocess in its own process group so we can SIGKILL the
-	// entire tree on timeout. Default exec.CommandContext only kills the
-	// main PID; children (e.g., `sh -c "sleep 5"` spawns `sleep` as a
-	// child) survive and keep stdout/stderr pipes open, deadlocking
-	// wg.Wait below.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Env = env
+	configureProcGroup(cmd)
 	cmd.Cancel = func() error {
 		if cmd.Process == nil {
 			return nil
 		}
-		// Negative PID targets the process group.
-		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		return killProcGroup(cmd.Process, "KILL")
 	}
-	// Belt and suspenders: if the children still hold pipes open after
-	// Cancel, force-close them after this delay so Wait can return.
+	// Force-close pipes if grandchildren survive Cancel so Wait returns promptly.
 	cmd.WaitDelay = 500 * time.Millisecond
 
 	stdout, err := cmd.StdoutPipe()
@@ -79,9 +73,16 @@ func Exec(ctx context.Context, req execproto.ExecRequest, execEnabled bool, envA
 	}
 
 	var wg sync.WaitGroup
+	var stdoutTruncated, stderrTruncated bool
 	wg.Add(2)
-	go streamChunks(&wg, stdout, "stdout", onChunk)
-	go streamChunks(&wg, stderr, "stderr", onChunk)
+	go func() {
+		defer wg.Done()
+		stdoutTruncated = streamChunks(stdout, "stdout", onChunk)
+	}()
+	go func() {
+		defer wg.Done()
+		stderrTruncated = streamChunks(stderr, "stderr", onChunk)
+	}()
 
 	// Drain pipes before cmd.Wait — Wait closes parent pipe ends, so calling
 	// it before goroutines reach EOF can truncate fast-exiting commands.
@@ -92,6 +93,8 @@ func Exec(ctx context.Context, req execproto.ExecRequest, execEnabled bool, envA
 	complete := execproto.ExecComplete{
 		DurationMs: int(dur / time.Millisecond),
 		TimedOut:   cctx.Err() == context.DeadlineExceeded,
+		Truncated:  stdoutTruncated || stderrTruncated,
+		DroppedEnv: dropped,
 	}
 	if waitErr != nil {
 		var ee *exec.ExitError
@@ -106,31 +109,70 @@ func Exec(ctx context.Context, req execproto.ExecRequest, execEnabled bool, envA
 	return complete, nil
 }
 
-func buildEnv(allow []string, extra map[string]string) []string {
+func envKeyNorm(k string) string {
+	if runtime.GOOS == "windows" {
+		return strings.ToUpper(k)
+	}
+	return k
+}
+
+func buildEnv(allow []string, extra map[string]string) ([]string, []string) {
 	allowed := make(map[string]struct{}, len(allow))
 	for _, k := range allow {
-		allowed[k] = struct{}{}
+		allowed[envKeyNorm(k)] = struct{}{}
 	}
-	env := make([]string, 0, len(allow)+len(extra))
+
+	merged := make(map[string]string, len(allow))
+	seenNorm := make(map[string]string, len(allow))
+	order := make([]string, 0, len(allow))
 	for _, kv := range osEnviron() {
 		if eq := strings.IndexByte(kv, '='); eq >= 0 {
-			if _, ok := allowed[kv[:eq]]; ok {
-				env = append(env, kv)
+			k := kv[:eq]
+			nk := envKeyNorm(k)
+			if _, ok := allowed[nk]; ok {
+				if canon, seen := seenNorm[nk]; seen {
+					merged[canon] = kv[eq+1:]
+				} else {
+					seenNorm[nk] = k
+					order = append(order, k)
+					merged[k] = kv[eq+1:]
+				}
 			}
 		}
 	}
-	for k, v := range extra {
-		if _, ok := allowed[k]; ok {
-			env = append(env, k+"="+v)
+
+	extraKeys := make([]string, 0, len(extra))
+	for k := range extra {
+		extraKeys = append(extraKeys, k)
+	}
+	sort.Strings(extraKeys)
+
+	var dropped []string
+	for _, k := range extraKeys {
+		nk := envKeyNorm(k)
+		if _, ok := allowed[nk]; ok {
+			if canon, seen := seenNorm[nk]; seen {
+				merged[canon] = extra[k]
+			} else {
+				seenNorm[nk] = k
+				order = append(order, k)
+				merged[k] = extra[k]
+			}
+		} else {
+			dropped = append(dropped, k)
 		}
 	}
-	return env
+
+	env := make([]string, 0, len(order))
+	for _, k := range order {
+		env = append(env, k+"="+merged[k])
+	}
+	return env, dropped
 }
 
 const chunkSize = 64 * 1024
 
-func streamChunks(wg *sync.WaitGroup, r io.Reader, name string, onChunk OnChunk) {
-	defer wg.Done()
+func streamChunks(r io.Reader, name string, onChunk OnChunk) bool {
 	buf := make([]byte, chunkSize)
 	var total int
 	for {
@@ -142,10 +184,9 @@ func streamChunks(wg *sync.WaitGroup, r io.Reader, name string, onChunk OnChunk)
 					data := make([]byte, n)
 					copy(data, buf[:n])
 					onChunk(execproto.ExecChunk{Stream: name, Data: data})
-					total += n
 				}
 				_, _ = io.Copy(io.Discard, r)
-				return
+				return true
 			}
 			data := make([]byte, n)
 			copy(data, buf[:n])
@@ -153,7 +194,7 @@ func streamChunks(wg *sync.WaitGroup, r io.Reader, name string, onChunk OnChunk)
 			total += n
 		}
 		if err != nil {
-			return
+			return false
 		}
 	}
 }

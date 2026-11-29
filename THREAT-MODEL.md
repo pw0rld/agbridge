@@ -14,20 +14,20 @@ The threat model is intentionally written for two readers:
   can poke holes in it.
 
 If you find a gap between what this document promises and what the
-code does, please open an issue (or email — see SECURITY.md once
-that lands).
+code does, please report security issues privately per
+[SECURITY.md](SECURITY.md) (or open a regular issue for non-security
+documentation gaps).
 
 ---
 
 ## Architecture (one paragraph)
 
-agbridge has three components. The **daemon** runs on the host you
-want an AI to operate; it holds capabilities (file read/write, exec,
-port-forward). The **gateway** is a relay that brokers connections
-between daemons and bridges. The **bridge** runs on the host where
-your AI client (Claude Code / Codex / etc.) lives; it speaks MCP to
-the AI client and translates MCP calls into daemon-bound frames over
-the gateway.
+The **daemon** runs on the host you want an AI to operate and carries
+out file and exec operations. The **gateway** authenticates and relays
+connections between daemons and CLI clients. The **CLI client**, called
+a **bridge** in the protocol and enrollment state, runs one command on
+behalf of the AI assistant and sends daemon-bound frames through the
+gateway.
 
 The interesting threat model question is: **how much do you have to
 trust the gateway?** The honest answer is *less than you'd think* —
@@ -88,8 +88,7 @@ The threat model **does not** assume:
 - Compromise of the operator's local development machine
   (used to issue enrollment tokens).
 - A user-supplied AI client that's been replaced with a malicious
-  binary (the trust boundary is the bridge ↔ daemon protocol, not
-  the AI client ↔ bridge MCP local socket).
+  binary. The trust boundary is the bridge ↔ daemon protocol.
 
 ---
 
@@ -105,18 +104,24 @@ of these fields can be mutated at runtime by any protocol message:
 - `forbidden_ports`
 - `env_allowlist`
 
-**Code path proof.** `cmd/agbridge/daemon.go` loads config once in
-`loadDaemonConfig`; the loaded struct is cached in
-`daemonState.cfg` and `daemonState.e2e`. No code site writes to those
-fields after `runDaemonSession` starts. The dispatch table in
-`daemonState.dispatch` (`cmd/agbridge/daemon.go:281`) is a flat
-switch over frame types — none of the cases touches ACL state.
+**Code path proof.** `internal/daemon/runner.go` (`daemon.LoadConfig`
+and `daemon.LoadE2EDeps`, invoked once from `cmd/agbridge/daemon.go`)
+loads and validates configuration at startup; the immutable policy is
+stored in `daemon.State.cfg` and `daemon.State.e2e`
+(`internal/daemon/session.go`). No code site writes to those fields
+after `daemon.RunSessionWithOptions` starts. The dispatch table in
+`(*daemon.State).dispatch` (`internal/daemon/session.go`) and its
+handlers (`internal/daemon/handlers.go`) never mutate ACL state.
 
 **Tests pin this.**
-- `TestDaemonDispatchHasNoConfigMutationCase`
-  (`cmd/agbridge/zero_trust_test.go`) snapshots `allowedPubs` before
-  dispatching every recognized frame type with empty payload, then
-  verifies the slice header and contents are byte-equal afterwards.
+- `TestDaemonDispatchAndCalleesHaveNoPolicyMutation`
+  (`internal/daemon/zero_trust_test.go`) and
+  `TestDaemonDispatchHasNoConfigMutationCase`
+  (`cmd/agbridge/zero_trust_test.go`) walk the AST of `internal/daemon`
+  from `(*State).dispatch` across all transitive callees and `State`
+  methods to verify neither `e2e` nor `cfg` is mutated or has its
+  address taken, while also checking `cmd/agbridge/daemon.go` remains a
+  thin CLI wrapper.
 - `TestPeerAllowedRejectsAllWhenRequiredAndEmpty` exercises the
   belt-and-suspenders runtime check that even if startup validation
   somehow let `required + empty allowlist` slip through, the peer
@@ -134,10 +139,10 @@ the bridge and refuses any peer whose static pubkey is not in
 `allowed_bridge_pubkeys`. The match is byte-exact (`bytes.Equal`); no
 prefix, length, or string-form comparisons.
 
-**Code path proof.** `cmd/agbridge/daemon.go:417` (`handleNoiseInit`)
-calls `peerAllowed` after `ReadMessage1` decrypts the bridge's
-identity. `peerAllowed` (`cmd/agbridge/daemon.go:439`) iterates
-`s.e2e.allowedPubs` with `bytes.Equal`.
+**Code path proof.** `internal/daemon/e2e.go` (`(*State).prepareNoise`)
+calls `(*State).PeerAllowed` after `ReadMessage1` decrypts the bridge's
+identity. `PeerAllowed` iterates
+`s.e2e.AllowedPubs` with `bytes.Equal`.
 
 **Tests pin this.**
 - `TestPeerAllowedRejectsUnknownPubkey`
@@ -177,6 +182,31 @@ can, by design.
 
 ---
 
+### Bridge session lifecycle
+
+The gateway admits one bridge session per daemon and returns `daemon_busy`
+before accepting an overlapping session (`agbridge status` uses a read-only
+`StatusOnly` probe that inspects online/busy state without acquiring a
+daemon lease). The bridge has 10 seconds to send its first routed request
+after admission. WebSocket pings run every 5 seconds and close connections
+after a 40-second pong/activity gap (`defaultPongTimeout = 40s`) at the next
+heartbeat check; if a legitimately authenticated daemon reconnects sooner
+than the dead-peer timeout, the gateway supersedes the stale daemon session
+and notifies any in-flight bridge immediately.
+When both peers negotiate lifecycle support, the daemon creates a request
+context and Noise state for the
+admitted session. The gateway keeps the daemon reserved on disconnect until
+a matching `SessionEndAck` confirms cancellation and request-handler cleanup.
+If the acknowledgement is missing, the gateway closes that daemon connection
+and admits the next bridge only after the daemon reconnects.
+
+A gateway with lifecycle support also closes a legacy daemon connection when
+its bridge disconnects. With a legacy gateway, an updated daemon can cancel the
+previous session when a new Noise handshake succeeds. The legacy gateway
+provides neither per-daemon admission nor bridge disconnect notifications.
+When E2E is disabled on that connection, requests are scoped to the daemon's
+gateway connection until it closes. Update both peers for the full lifecycle.
+
 ## Known limitations (we don't pretend to defend against these)
 
 - **No per-frame rate limiting.** A malicious bridge can flood the
@@ -187,13 +217,6 @@ can, by design.
   forwarding is gated by a per-port forbidden list rather than a
   per-port allowlist. Operators who care should set this explicitly
   in `state.json`.
-
-- **Bridge ↔ AI client local socket has no authentication.** Any
-  local process running under the bridge UID can connect to the
-  bridge's MCP socket and issue tool calls. This is acceptable
-  because if an attacker is already running code as the bridge UID,
-  they don't need agbridge — they can just `ssh`. But it's worth
-  knowing.
 
 ---
 
@@ -214,14 +237,15 @@ can, by design.
 
 If you're adding a new feature that touches:
 
-- The dispatch table in `cmd/agbridge/daemon.go:dispatch`
+- The dispatch table or handlers in `internal/daemon/` (`(*State).dispatch` in `internal/daemon/session.go` and `internal/daemon/handlers.go`, or the CLI entrypoint `cmd/agbridge/daemon.go`)
 - `sandbox.RefuseRoot` or the CLI-side working-directory resolver
   (`cmd/agbridge/cli_workingdir.go`)
-- The Noise handshake / peer authentication
-- Any field on `daemonState` or `daemonE2EDeps`
+- The Noise handshake / peer authentication (`internal/daemon/e2e.go`)
+- Any field on `daemon.State` or `daemon.E2EDeps`
 
 ...you should also update this document. Run the tests under
-`cmd/agbridge/zero_trust_test.go` and `internal/sandbox/sandbox_test.go` —
+`internal/daemon/zero_trust_test.go`, `cmd/agbridge/zero_trust_test.go`, and
+`internal/sandbox/sandbox_test.go` —
 they're the load-bearing evidence behind the invariants above. If a new
 feature breaks one of them, the right move is usually to rethink the
 feature, not to weaken the test.

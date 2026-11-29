@@ -3,7 +3,11 @@
 // on the wire (encoding/json's []byte handling).
 package execproto
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"math"
+	"time"
+)
 
 // ExecRequest is the bridge → daemon command-run request.
 type ExecRequest struct {
@@ -12,6 +16,18 @@ type ExecRequest struct {
 	Cwd       string            `json:"cwd"`
 	Env       map[string]string `json:"env,omitempty"`
 	TimeoutMs int               `json:"timeout_ms,omitempty"`
+}
+
+// Timeout returns the effective daemon execution deadline.
+func (r ExecRequest) Timeout() time.Duration {
+	switch {
+	case r.TimeoutMs <= 0:
+		return 5 * time.Minute
+	case int64(r.TimeoutMs) > math.MaxInt64/int64(time.Millisecond):
+		return time.Duration(math.MaxInt64)
+	default:
+		return time.Duration(r.TimeoutMs) * time.Millisecond
+	}
 }
 
 // ExecChunk is a slice of stdout or stderr streaming from daemon → bridge.
@@ -24,11 +40,16 @@ type ExecChunk struct {
 // ExecComplete signals subprocess termination. Bridge SHOULD treat receiving
 // this as the end-of-stream marker for that request.
 type ExecComplete struct {
-	ExitCode   int  `json:"exitcode"`
-	DurationMs int  `json:"duration_ms"`
-	TimedOut   bool `json:"timed_out,omitempty"`
-	Truncated  bool `json:"truncated,omitempty"`
+	ExitCode   int      `json:"exitcode"`
+	DurationMs int      `json:"duration_ms"`
+	TimedOut   bool     `json:"timed_out,omitempty"`
+	Truncated  bool     `json:"truncated,omitempty"`
+	DroppedEnv []string `json:"dropped_env,omitempty"`
 }
+
+// ExecResponse aliases ExecComplete for callers referring to the terminal
+// exec response payload uniformly.
+type ExecResponse = ExecComplete
 
 func (r ExecRequest) Encode() ([]byte, error)  { return json.Marshal(r) }
 func (c ExecChunk) Encode() ([]byte, error)    { return json.Marshal(c) }

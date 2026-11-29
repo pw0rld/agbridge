@@ -2,6 +2,8 @@ package tools
 
 import (
 	"bufio"
+	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -9,6 +11,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/pw0rld/agbridge/internal/searchproto"
 )
@@ -19,47 +22,78 @@ const SearchDefaultMaxResults = 200
 // SearchDefaultMaxFiles is the cap on files traversed.
 const SearchDefaultMaxFiles = 10000
 
-// SearchSnippetCap trims long lines so a 10 MB single-line file doesn't
-// blow up the response.
+// SearchSnippetCap trims long lines (UTF-8 rune-safely) so a huge single-line
+// file doesn't blow up the response.
 const SearchSnippetCap = 200
 
+// searchMaxLineBytes is the bufio.Scanner max token size per line.
+const searchMaxLineBytes = 4 * 1024 * 1024
+
 // defaultIgnoredDirs are skipped during directory walk regardless of
-// glob. AI agents almost never want to grep these.
+// glob. AI agents almost never want to grep these, and .agbridge-backups
+// prevents leaking pre-edit secrets.
 var defaultIgnoredDirs = map[string]struct{}{
-	".git":            {},
-	"node_modules":    {},
-	"vendor":          {},
-	"__pycache__":     {},
-	".next":           {},
-	"dist":            {},
-	"build":           {},
-	"target":          {},
-	".venv":           {},
-	"venv":            {},
-	".tox":            {},
-	".pytest_cache":   {},
-	".mypy_cache":     {},
-	".ruff_cache":     {},
-	".idea":           {},
-	".vscode":         {},
-	".DS_Store":       {},
-	".cache":          {},
-	".cargo":          {},
-	".gradle":         {},
-	".terraform":      {},
+	".git":          {},
+	BackupDirName:   {},
+	"node_modules":  {},
+	"vendor":        {},
+	"__pycache__":   {},
+	".next":         {},
+	"dist":          {},
+	"build":         {},
+	"target":        {},
+	".venv":         {},
+	"venv":          {},
+	".tox":          {},
+	".pytest_cache": {},
+	".mypy_cache":   {},
+	".ruff_cache":   {},
+	".idea":         {},
+	".vscode":       {},
+	".DS_Store":     {},
+	".cache":        {},
+	".cargo":        {},
+	".gradle":       {},
+	".terraform":    {},
 }
 
 // Search walks path and returns matches.
-// regex=true (default) treats pattern as RE2; regex=false treats as a
-// literal substring. Glob (e.g. "**/*.go") further filters files; empty
-// = no extra filter.
+// regex=true treats pattern as RE2; regex=false treats pattern as a literal
+// substring. Glob (e.g. "**/*.go", "src/**/test_*.py") further filters files;
+// empty = no extra filter.
 func Search(req searchproto.SearchRequest) searchproto.SearchResponse {
+	return SearchContext(context.Background(), req)
+}
+
+// SearchContext checks for cancellation between directory entries and lines.
+func SearchContext(ctx context.Context, req searchproto.SearchRequest) searchproto.SearchResponse {
 	t0 := time.Now()
 	if req.Pattern == "" {
-		return searchproto.SearchResponse{Err: "bad_payload", ErrDetail: "pattern required"}
+		return searchproto.SearchResponse{
+			Results:   make([]searchproto.SearchMatch, 0),
+			Err:       "bad_payload",
+			ErrDetail: "pattern required",
+		}
 	}
 	if req.Path == "" {
-		return searchproto.SearchResponse{Err: "bad_payload", ErrDetail: "path required"}
+		return searchproto.SearchResponse{
+			Results:   make([]searchproto.SearchMatch, 0),
+			Err:       "bad_payload",
+			ErrDetail: "path required",
+		}
+	}
+
+	rootInfo, err := os.Stat(req.Path)
+	if err != nil {
+		code := "stat_failed"
+		if errors.Is(err, fs.ErrNotExist) {
+			code = "not_found"
+		}
+		return searchproto.SearchResponse{
+			Results:   make([]searchproto.SearchMatch, 0),
+			Err:       code,
+			ErrDetail: err.Error(),
+		}
 	}
 
 	maxResults := req.MaxResults
@@ -71,13 +105,22 @@ func Search(req searchproto.SearchRequest) searchproto.SearchResponse {
 		maxFiles = SearchDefaultMaxFiles
 	}
 
-	// Default regex=true behavior — if regex field default is false
-	// when omitted in JSON, we'd need a *bool. Practically: AI agents
-	// will pass regex=true explicitly. When omitted, assume regex.
-	// (Set regex=false explicitly for literal.)
-	regexMode := req.Regex || !explicitlyLiteral(req)
+	var globMatcher *compiledGlob
+	if req.Glob != "" {
+		var gerr error
+		globMatcher, gerr = compileSearchGlob(req.Glob)
+		if gerr != nil {
+			return searchproto.SearchResponse{
+				Results:   make([]searchproto.SearchMatch, 0),
+				Err:       "bad_pattern",
+				ErrDetail: "invalid glob: " + gerr.Error(),
+			}
+		}
+	}
+
+	regexMode := req.Regex
 	var re *regexp.Regexp
-	var literalLower string
+	var literalNeedle string
 	if regexMode {
 		pattern := req.Pattern
 		if req.CaseInsensitive {
@@ -86,49 +129,69 @@ func Search(req searchproto.SearchRequest) searchproto.SearchResponse {
 		var err error
 		re, err = regexp.Compile(pattern)
 		if err != nil {
-			return searchproto.SearchResponse{Err: "bad_pattern", ErrDetail: err.Error()}
+			return searchproto.SearchResponse{
+				Results:   make([]searchproto.SearchMatch, 0),
+				Err:       "bad_pattern",
+				ErrDetail: err.Error(),
+			}
 		}
 	} else {
-		literalLower = req.Pattern
+		literalNeedle = req.Pattern
 		if req.CaseInsensitive {
-			literalLower = strings.ToLower(literalLower)
+			literalNeedle = strings.ToLower(literalNeedle)
 		}
 	}
 
-	// Initialize to empty slice (not nil) so JSON marshals as [] instead
-	// of null — friendlier for clients that always do `for m in results`.
 	results := make([]searchproto.SearchMatch, 0)
 	var (
-		totalMatches int
-		filesSeen    int
-		stoppedEarly bool
+		totalMatches  int
+		filesSeen     int
+		stoppedEarly  bool
+		scanErrCode   string
+		scanErrDetail string
 	)
 
 	walkErr := filepath.WalkDir(req.Path, func(p string, d fs.DirEntry, err error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if err != nil {
-			return nil // skip unreadable entries
+			return nil // skip unreadable child entries
 		}
 		if d.IsDir() {
-			if _, skip := defaultIgnoredDirs[d.Name()]; skip {
-				return filepath.SkipDir
+			if p != req.Path {
+				if _, skip := defaultIgnoredDirs[d.Name()]; skip {
+					return filepath.SkipDir
+				}
 			}
 			return nil
 		}
+		if rootInfo.IsDir() && isIgnoredBackupFile(d.Name()) {
+			return nil
+		}
+		if globMatcher != nil {
+			var relSlash string
+			if rootInfo.IsDir() {
+				rel, relErr := filepath.Rel(req.Path, p)
+				if relErr != nil {
+					return nil
+				}
+				relSlash = filepath.ToSlash(rel)
+			} else {
+				relSlash = filepath.Base(p)
+			}
+			if !globMatcher.match(relSlash, filepath.Base(p)) {
+				return nil
+			}
+		}
+
 		filesSeen++
 		if filesSeen > maxFiles {
+			filesSeen--
 			stoppedEarly = true
 			return filepath.SkipAll
 		}
-		if req.Glob != "" {
-			rel, _ := filepath.Rel(req.Path, p)
-			matched, err := filepath.Match(req.Glob, filepath.Base(p))
-			if err != nil || !matched {
-				// Also try matching the relative path for ** patterns
-				if m2, _ := filepath.Match(req.Glob, rel); !m2 {
-					return nil
-				}
-			}
-		}
+
 		// Skip binary-ish files heuristically: open + sniff first 512B
 		f, err := os.Open(p)
 		if err != nil {
@@ -137,14 +200,14 @@ func Search(req searchproto.SearchRequest) searchproto.SearchResponse {
 		head := make([]byte, 512)
 		n, _ := f.Read(head)
 		if isBinary(head[:n]) {
-			f.Close()
+			_ = f.Close()
 			return nil
 		}
 		_, _ = f.Seek(0, 0)
 		scanner := bufio.NewScanner(f)
-		scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+		scanner.Buffer(make([]byte, 0, 64*1024), searchMaxLineBytes)
 		lineNum := 0
-		for scanner.Scan() {
+		for ctx.Err() == nil && scanner.Scan() {
 			lineNum++
 			line := scanner.Text()
 			var matchedLine bool
@@ -160,7 +223,7 @@ func Search(req searchproto.SearchRequest) searchproto.SearchResponse {
 				if req.CaseInsensitive {
 					target = strings.ToLower(target)
 				}
-				idx := strings.Index(target, literalLower)
+				idx := strings.Index(target, literalNeedle)
 				if idx >= 0 {
 					matchedLine = true
 					matchCol = idx + 1
@@ -169,25 +232,31 @@ func Search(req searchproto.SearchRequest) searchproto.SearchResponse {
 			if matchedLine {
 				totalMatches++
 				if len(results) < maxResults {
-					snippet := line
-					if len(snippet) > SearchSnippetCap {
-						snippet = snippet[:SearchSnippetCap] + "…"
-					}
 					results = append(results, searchproto.SearchMatch{
 						File:    p,
 						Line:    lineNum,
 						Column:  matchCol,
-						Snippet: snippet,
+						Snippet: truncateSnippet(line, SearchSnippetCap),
 					})
 				} else {
-					// Keep counting beyond maxResults so callers learn
-					// the true total. Setting Truncated tells them
-					// .Results is the prefix.
 					stoppedEarly = true
 				}
 			}
 		}
-		f.Close()
+		sErr := scanner.Err()
+		_ = f.Close()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if sErr != nil {
+			if errors.Is(sErr, bufio.ErrTooLong) {
+				scanErrCode = "line_too_long"
+			} else {
+				scanErrCode = "read_failed"
+			}
+			scanErrDetail = fmt.Sprintf("%s: %v", p, sErr)
+			return sErr
+		}
 		return nil
 	})
 
@@ -198,7 +267,10 @@ func Search(req searchproto.SearchRequest) searchproto.SearchResponse {
 		TotalFilesSearched: filesSeen,
 		DurationMs:         time.Since(t0).Milliseconds(),
 	}
-	if walkErr != nil && !errsIsSkipAll(walkErr) {
+	if scanErrCode != "" {
+		resp.Err = scanErrCode
+		resp.ErrDetail = scanErrDetail
+	} else if walkErr != nil && !errsIsSkipAll(walkErr) {
 		resp.Err = "walk_failed"
 		resp.ErrDetail = walkErr.Error()
 	}
@@ -206,27 +278,142 @@ func Search(req searchproto.SearchRequest) searchproto.SearchResponse {
 }
 
 func errsIsSkipAll(err error) bool {
-	return err == filepath.SkipAll
+	return errors.Is(err, filepath.SkipAll)
 }
 
-// explicitlyLiteral can't actually tell from a plain struct whether
-// regex was set to false vs unset. We treat regex==false as "literal
-// requested" only when CaseInsensitive isn't set either AND pattern
-// looks like a plain string (no regex metachars). This isn't perfect
-// but matches the common AI usage: AI passes `regex: false` only when
-// it wants substring match.
-//
-// Simpler heuristic for now: trust the caller. If JSON omitted the
-// field, Go zero is false → "use regex by default" semantically wrong.
-// Instead, let the field default to regex=true via the wrapper layer:
-// the bridge MCP handler sets req.Regex = true when client omitted it.
-//
-// At this layer (daemon), we just use req.Regex as-is.
-func explicitlyLiteral(_ searchproto.SearchRequest) bool {
-	// Reserved for future heuristic; current wrapper sets Regex
-	// explicitly so we always return false here (meaning: don't
-	// override the request's value).
-	return false
+func isIgnoredBackupFile(name string) bool {
+	idx := strings.Index(name, ".bak.")
+	return idx >= 0 && idx+len(".bak.") < len(name)
+}
+
+// truncateSnippet trims s to at most maxBytes of content without splitting a
+// multi-byte UTF-8 rune mid-character, appending "…" when truncated.
+func truncateSnippet(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return "…"
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := 0
+	for cut < len(s) {
+		_, width := utf8.DecodeRuneInString(s[cut:])
+		if cut+width > maxBytes {
+			break
+		}
+		cut += width
+	}
+	return s[:cut] + "…"
+}
+
+type compiledGlob struct {
+	re       *regexp.Regexp
+	baseOnly bool
+}
+
+func (g *compiledGlob) match(relSlash, baseName string) bool {
+	if g.baseOnly {
+		return g.re.MatchString(baseName)
+	}
+	return g.re.MatchString(relSlash)
+}
+
+// compileSearchGlob compiles a slash-normalized glob (including `**`, `*`,
+// `?`, and `[...]` character classes) into a linear-time RE2 expression.
+// Patterns without `/` match against the file's basename; patterns containing
+// `/` (such as `**/*.go` or `src/**/test_*.py`) match against the slash-
+// normalized path relative to the search root.
+func compileSearchGlob(raw string) (*compiledGlob, error) {
+	glob := filepath.ToSlash(raw)
+	glob = strings.TrimPrefix(glob, "./")
+	baseOnly := !strings.Contains(glob, "/")
+
+	var b strings.Builder
+	b.WriteByte('^')
+	for i := 0; i < len(glob); {
+		switch glob[i] {
+		case '*':
+			if i+1 < len(glob) && glob[i+1] == '*' {
+				// Consume consecutive '*' beyond two.
+				j := i + 2
+				for j < len(glob) && glob[j] == '*' {
+					j++
+				}
+				if j < len(glob) && glob[j] == '/' {
+					// "**/" matches zero or more directory prefixes.
+					b.WriteString("(?:.+/)?")
+					i = j + 1
+				} else {
+					b.WriteString(".*")
+					i = j
+				}
+			} else {
+				b.WriteString("[^/]*")
+				i++
+			}
+		case '?':
+			b.WriteString("[^/]")
+			i++
+		case '[':
+			cls, nextIdx, err := parseGlobCharClass(glob, i)
+			if err != nil {
+				return nil, err
+			}
+			b.WriteString(cls)
+			i = nextIdx
+		default:
+			b.WriteString(regexp.QuoteMeta(glob[i : i+1]))
+			i++
+		}
+	}
+	b.WriteByte('$')
+	re, err := regexp.Compile(b.String())
+	if err != nil {
+		return nil, err
+	}
+	return &compiledGlob{re: re, baseOnly: baseOnly}, nil
+}
+
+func parseGlobCharClass(glob string, start int) (string, int, error) {
+	i := start + 1
+	if i >= len(glob) {
+		return "", 0, errors.New("unclosed '[' in glob")
+	}
+	var b strings.Builder
+	b.WriteByte('[')
+	if glob[i] == '!' || glob[i] == '^' {
+		b.WriteByte('^')
+		i++
+	}
+	if i < len(glob) && glob[i] == ']' {
+		b.WriteString(`\]`)
+		i++
+	}
+	closed := false
+	for i < len(glob) {
+		ch := glob[i]
+		if ch == ']' {
+			b.WriteByte(']')
+			i++
+			closed = true
+			break
+		}
+		if ch == '\\' {
+			if i+1 >= len(glob) {
+				return "", 0, errors.New("trailing '\\' in glob character class")
+			}
+			b.WriteByte('\\')
+			b.WriteByte(glob[i+1])
+			i += 2
+			continue
+		}
+		b.WriteByte(ch)
+		i++
+	}
+	if !closed {
+		return "", 0, errors.New("unclosed '[' in glob")
+	}
+	return b.String(), i, nil
 }
 
 // isBinary returns true if buf likely contains binary data (NUL bytes

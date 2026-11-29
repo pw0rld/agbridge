@@ -13,22 +13,17 @@ import (
 	"github.com/pw0rld/agbridge/internal/state"
 )
 
-// TestPwdBootstrapsFromCaps verifies that pwd, run against a fresh bridge
-// state with no WorkingDir set, bootstraps from the daemon's advertised
-// default_working_dir (via capabilities) and persists + prints it.
 func TestPwdBootstrapsFromCaps(t *testing.T) {
 	tmpDir := t.TempDir()
 	env := setupPhase4(t, &config.DaemonConfig{
 		DefaultWorkingDir: tmpDir,
 	})
 	opts := env.newCLIOpts()
-	g.timeout = 5 * time.Second
-	defer func() { g.timeout = 0 }()
-
 	dir := writeFixtureState(t, env)
-	prevStateDir := g.stateDir
+	prev := g
+	g.timeout = 5 * time.Second
 	g.stateDir = dir
-	defer func() { g.stateDir = prevStateDir }()
+	defer func() { g = prev }()
 
 	var out bytes.Buffer
 	cmd := newPwdCmd()
@@ -42,19 +37,15 @@ func TestPwdBootstrapsFromCaps(t *testing.T) {
 		t.Fatalf("pwd = %q, want %q", got, want)
 	}
 
-	// Verify the working directory was persisted to state.json
 	st, err := state.LoadBridge(filepath.Join(g.stateDir, "state.json"))
 	if err != nil {
 		t.Fatalf("LoadBridge: %v", err)
 	}
-	if st.WorkingDir != tmpDir {
-		t.Fatalf("WorkingDir = %q, want %q", st.WorkingDir, tmpDir)
+	if got := st.WorkingDirectory(opts.Target); got != tmpDir {
+		t.Fatalf("WorkingDirectory = %q, want %q", got, tmpDir)
 	}
 }
 
-// TestCdValidatesDirAndPersists verifies that cd stat-validates the target
-// directory against the daemon and persists it to state, so a subsequent
-// pwd reflects the new working directory.
 func TestCdValidatesDirAndPersists(t *testing.T) {
 	tmpDir := t.TempDir()
 	sub := filepath.Join(tmpDir, "sub")
@@ -66,13 +57,11 @@ func TestCdValidatesDirAndPersists(t *testing.T) {
 		DefaultWorkingDir: tmpDir,
 	})
 	opts := env.newCLIOpts()
-	g.timeout = 5 * time.Second
-	defer func() { g.timeout = 0 }()
-
 	dir := writeFixtureState(t, env)
-	prevStateDir := g.stateDir
+	prev := g
+	g.timeout = 5 * time.Second
 	g.stateDir = dir
-	defer func() { g.stateDir = prevStateDir }()
+	defer func() { g = prev }()
 
 	cdCmd := newCdCmd()
 	cdCmd.SetOut(&bytes.Buffer{})
@@ -94,26 +83,67 @@ func TestCdValidatesDirAndPersists(t *testing.T) {
 	}
 }
 
-// TestCdRejectsMissingDir verifies that cd fails when the target doesn't
-// exist on the daemon (stat fails).
 func TestCdRejectsMissingDir(t *testing.T) {
 	tmpDir := t.TempDir()
 	env := setupPhase4(t, &config.DaemonConfig{
 		DefaultWorkingDir: tmpDir,
 	})
 	opts := env.newCLIOpts()
-	g.timeout = 5 * time.Second
-	defer func() { g.timeout = 0 }()
-
 	dir := writeFixtureState(t, env)
-	prevStateDir := g.stateDir
+	prev := g
+	g.timeout = 5 * time.Second
 	g.stateDir = dir
-	defer func() { g.stateDir = prevStateDir }()
+	defer func() { g = prev }()
 
 	cmd := newCdCmd()
 	cmd.SetOut(&bytes.Buffer{})
 	cmd.SetContext(env.ctx)
 	if err := runCd(cmd, "does-not-exist", opts); err == nil {
 		t.Fatal("cd to missing dir should error")
+	}
+}
+
+// TestCdAllowsSymlinkToDirectory verifies F-5: `agbridge cd` passes
+// FollowSymlinks=true to Stat so changing into a symlinked directory succeeds,
+// while a symlink to a regular file is still rejected as not_a_directory.
+func TestCdAllowsSymlinkToDirectory(t *testing.T) {
+	tmpDir := t.TempDir()
+	realDir := filepath.Join(tmpDir, "real-dir")
+	if err := os.Mkdir(realDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dirLink := filepath.Join(tmpDir, "dir-link")
+	if err := os.Symlink(realDir, dirLink); err != nil {
+		t.Fatal(err)
+	}
+	realFile := filepath.Join(tmpDir, "file.txt")
+	if err := os.WriteFile(realFile, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fileLink := filepath.Join(tmpDir, "file-link")
+	if err := os.Symlink(realFile, fileLink); err != nil {
+		t.Fatal(err)
+	}
+
+	env := setupPhase4(t, &config.DaemonConfig{DefaultWorkingDir: tmpDir})
+	opts := env.newCLIOpts()
+	dir := writeFixtureState(t, env)
+	prev := g
+	g.timeout = 5 * time.Second
+	g.stateDir = dir
+	defer func() { g = prev }()
+
+	cdCmd := newCdCmd()
+	cdCmd.SetOut(&bytes.Buffer{})
+	cdCmd.SetContext(env.ctx)
+	if err := runCd(cdCmd, "dir-link", opts); err != nil {
+		t.Fatalf("cd into symlinked directory failed: %v", err)
+	}
+
+	cdFileCmd := newCdCmd()
+	cdFileCmd.SetOut(&bytes.Buffer{})
+	cdFileCmd.SetContext(env.ctx)
+	if err := runCd(cdFileCmd, fileLink, opts); err == nil {
+		t.Fatal("cd into symlink pointing to regular file should fail")
 	}
 }

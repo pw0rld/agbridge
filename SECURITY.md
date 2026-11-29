@@ -43,15 +43,20 @@ maintainers will handle the rest.
 
 In scope (please report):
 
-- **Bypass of `allowed_read_paths` / `allowed_write_paths` /
-  `allowed_exec_cwds`.** Any way to make the daemon access a file
-  or directory outside its configured allowlist.
+- **Bypass of the daemon account's privileges.** The operating system
+  controls which files the daemon can access. The configured working
+  directory supplies a base for relative paths.
 - **Bypass of `allowed_bridge_pubkeys`.** Any way to make a daemon
   accept a Noise handshake from a pubkey not on its list.
-- **Bypass of `forbidden_ports`.** Any way to make port-forward
-  reach a denied port.
-- **Authentication bypass** on enrollment, daemon-gateway handshake,
-  or bridge-gateway handshake.
+- **Bypass of `forbidden_ports` or SSRF network guards.** Any way to make
+  `port_forward` reach a denied port or non-loopback/metadata host by
+  default, or make `UploadURL` (`source=url`) reach loopback, link-local
+  metadata (`169.254.0.0/16`, `fe80::/10`), multicast, or private IP ranges
+  across initial connections or HTTP redirects.
+- **Authentication or credential-protection bypass** on enrollment
+  (including certificate-pinned `POST /v1/enroll` token submission and
+  SHA-256 hashed storage in `tokens.json` / `gateway-state.json`),
+  daemon-gateway handshake, or bridge-gateway handshake.
 - **Code injection** via daemon inputs (file paths, exec args,
   search patterns, edit content).
 - **Cryptographic flaws** in the Noise channel or TLS setup.
@@ -61,7 +66,7 @@ In scope (please report):
 
 Out of scope:
 
-- Vulnerabilities in dependencies (Go stdlib, `nhooyr.io/websocket`,
+- Vulnerabilities in dependencies (Go stdlib, `github.com/gorilla/websocket`,
   etc.) that haven't been disclosed upstream. Please report those to
   the upstream project first; we'll track and update.
 - Issues that require kernel-level compromise of the daemon host

@@ -26,8 +26,9 @@ func TestTargetsLists(t *testing.T) {
 	if err := state.SaveBridge(filepath.Join(dir, "state.json"), st); err != nil {
 		t.Fatal(err)
 	}
+	prev := g
 	g.stateDir = dir
-	defer func() { g.stateDir = "" }()
+	defer func() { g = prev }()
 
 	var out bytes.Buffer
 	cmd := newTargetsCmd()
@@ -47,15 +48,17 @@ func TestTargetsJSON(t *testing.T) {
 	dir := t.TempDir()
 	st := &state.BridgeState{
 		Version:       state.CurrentVersion,
+		AgentName:     "alice",
 		DefaultTarget: "dev1",
 		KnownDaemons: map[string]state.DaemonRef{
 			"dev1": {DeviceID: "d1", Pubkey: "p1", PinSource: "tofu", FirstSeen: time.Now()},
 		},
 	}
 	_ = state.SaveBridge(filepath.Join(dir, "state.json"), st)
+	prev := g
 	g.stateDir = dir
 	g.json = true
-	defer func() { g.stateDir = ""; g.json = false }()
+	defer func() { g = prev }()
 
 	var out bytes.Buffer
 	cmd := newTargetsCmd()

@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 )
@@ -30,7 +31,11 @@ func ensureBinary(t *testing.T) string {
 			binErr = err
 			return
 		}
-		binPath = filepath.Join(dir, "agbridge")
+		name := "agbridge"
+		if runtime.GOOS == "windows" {
+			name = "agbridge.exe"
+		}
+		binPath = filepath.Join(dir, name)
 		cmd := exec.Command("go", "build", "-o", binPath, ".")
 		if out, err := cmd.CombinedOutput(); err != nil {
 			binErr = fmt.Errorf("go build: %v\n%s", err, out)

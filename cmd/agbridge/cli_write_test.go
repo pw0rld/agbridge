@@ -15,9 +15,6 @@ import (
 	"github.com/pw0rld/agbridge/internal/config"
 )
 
-// TestWriteLiveAgainstFixture exercises the full WriteFileHandler
-// round-trip against the in-process fake daemon. Verifies the bytes
-// land on disk byte-for-byte and the printed sha256 matches.
 func TestWriteLiveAgainstFixture(t *testing.T) {
 	tmpDir := t.TempDir()
 	dst := filepath.Join(tmpDir, "out.txt")
@@ -27,8 +24,9 @@ func TestWriteLiveAgainstFixture(t *testing.T) {
 		DefaultWorkingDir: tmpDir,
 	})
 	opts := env.newCLIOpts()
+	prev := g
 	g.timeout = 5 * time.Second
-	defer func() { g.timeout = 0 }()
+	defer func() { g = prev }()
 
 	var out bytes.Buffer
 	cmd := newWriteCmd()
@@ -53,10 +51,6 @@ func TestWriteLiveAgainstFixture(t *testing.T) {
 	}
 }
 
-// TestWriteEmptyContent verifies the touch-like semantics: passing
-// zero bytes produces a zero-byte file on the daemon. This mirrors the
-// existing handler-level TestSmokeF9WriteFileEmptyContent so a
-// regression at either layer is caught.
 func TestWriteEmptyContent(t *testing.T) {
 	tmpDir := t.TempDir()
 	dst := filepath.Join(tmpDir, "empty.flag")
@@ -65,8 +59,9 @@ func TestWriteEmptyContent(t *testing.T) {
 		DefaultWorkingDir: tmpDir,
 	})
 	opts := env.newCLIOpts()
+	prev := g
 	g.timeout = 5 * time.Second
-	defer func() { g.timeout = 0 }()
+	defer func() { g = prev }()
 
 	var out bytes.Buffer
 	cmd := newWriteCmd()
@@ -85,12 +80,7 @@ func TestWriteEmptyContent(t *testing.T) {
 	}
 }
 
-// TestResolveWriteContentSources exercises the priority order of
-// content sources without touching the daemon. Locks down stdin
-// fallback, --content (including empty), --from-file, and the
-// mutually-exclusive guard.
 func TestResolveWriteContentSources(t *testing.T) {
-	// 1. --content "inline" wins.
 	cmd := newWriteCmd()
 	cmd.SetIn(strings.NewReader("from-stdin"))
 	got, err := resolveWriteContent(cmd, "inline", true, "")
@@ -101,8 +91,6 @@ func TestResolveWriteContentSources(t *testing.T) {
 		t.Errorf("inline: got %q", got)
 	}
 
-	// 2. --content "" is an explicit zero-byte write, NOT a fallback
-	// to stdin.
 	cmd2 := newWriteCmd()
 	cmd2.SetIn(strings.NewReader("from-stdin"))
 	got, err = resolveWriteContent(cmd2, "", true, "")
@@ -113,7 +101,6 @@ func TestResolveWriteContentSources(t *testing.T) {
 		t.Errorf("empty content: got %q want []", got)
 	}
 
-	// 3. --from-file reads from local disk.
 	tmpDir := t.TempDir()
 	srcPath := filepath.Join(tmpDir, "src")
 	if err := os.WriteFile(srcPath, []byte("from-file"), 0o644); err != nil {
@@ -128,7 +115,6 @@ func TestResolveWriteContentSources(t *testing.T) {
 		t.Errorf("from-file: got %q", got)
 	}
 
-	// 4. Default: stdin.
 	cmd4 := newWriteCmd()
 	cmd4.SetIn(strings.NewReader("from-stdin"))
 	got, err = resolveWriteContent(cmd4, "", false, "")
@@ -139,7 +125,6 @@ func TestResolveWriteContentSources(t *testing.T) {
 		t.Errorf("stdin: got %q", got)
 	}
 
-	// 5. --content + --from-file together fails loudly.
 	cmd5 := newWriteCmd()
 	if _, err := resolveWriteContent(cmd5, "a", true, "/tmp/x"); err == nil {
 		t.Errorf("expected error when both flags set")

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -162,5 +163,87 @@ func TestRotationSizeAccountingAcrossOpen(t *testing.T) {
 	_ = w2.Append(map[string]any{"x": "another-line-that-should-cause-rotation", "ts": "fixed"})
 	if _, err := os.Stat(p + ".1"); err != nil {
 		t.Errorf("expected rotation on second open, .1 missing: %v", err)
+	}
+}
+
+func TestOpenAndRotateCreate0600Perms(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX file mode bits are not enforced on Windows")
+	}
+	dir := t.TempDir()
+	p := filepath.Join(dir, "audit.jsonl")
+	w, err := OpenWith(p, Options{MaxBytes: 40, MaxBackups: 2})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer w.Close()
+
+	info, err := os.Stat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("initial audit file perms = %o, want 0600", perm)
+	}
+	for i := 0; i < 4; i++ {
+		if err := w.Append(map[string]any{"i": i, "ts": "fixed"}); err != nil {
+			t.Fatalf("append: %v", err)
+		}
+	}
+	for _, target := range []string{p, p + ".1"} {
+		st, err := os.Stat(target)
+		if err != nil {
+			t.Fatalf("stat %s: %v", target, err)
+		}
+		if perm := st.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("%s perms = %o, want 0600", target, perm)
+		}
+	}
+}
+
+func TestRotateFailureSelfHealsOnNextAppend(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("renaming a directory with an open file handle is disallowed on Windows")
+	}
+	base := t.TempDir()
+	sub := filepath.Join(base, "logs")
+	if err := os.MkdirAll(sub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(sub, "audit.jsonl")
+	w, err := OpenWith(p, Options{MaxBytes: 40, MaxBackups: 2})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer w.Close()
+
+	if err := w.Append(map[string]any{"step": 1, "ts": "fixed"}); err != nil {
+		t.Fatalf("first append: %v", err)
+	}
+
+	// Move parent directory away transiently so rotateLocked's openAppend fails
+	// with ENOENT even when tests run as root inside a container.
+	moved := filepath.Join(base, "logs-moved")
+	if err := os.Rename(sub, moved); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Append(map[string]any{"step": 2, "msg": "triggers-rotation", "ts": "fixed"}); err == nil {
+		t.Fatal("expected rotation reopen failure while parent dir is missing")
+	}
+
+	// Restore directory; next Append must self-heal by reopening p instead of
+	// writing to a closed file descriptor forever.
+	if err := os.Rename(moved, sub); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Append(map[string]any{"step": 3, "recovered": true, "ts": "fixed"}); err != nil {
+		t.Fatalf("expected self-healing reopen on next Append, got: %v", err)
+	}
+	data, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatalf("read recovered audit log: %v", err)
+	}
+	if !strings.Contains(string(data), `"recovered":true`) {
+		t.Fatalf("recovered event missing from %s: %q", p, string(data))
 	}
 }

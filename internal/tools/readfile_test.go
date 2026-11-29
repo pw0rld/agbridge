@@ -202,3 +202,16 @@ func TestReadFileExceedsMaxSize(t *testing.T) {
 		t.Errorf("err: %q", complete.Err)
 	}
 }
+
+func TestReadFileRejectsDirectory(t *testing.T) {
+	dir := t.TempDir()
+	complete, err := ReadFile(context.Background(),
+		fileproto.FileReadRequest{Path: dir}, 1<<20,
+		func(c fileproto.FileChunk) {})
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	if complete.Err != "is_a_directory" {
+		t.Errorf("expected is_a_directory, got %q (%s)", complete.Err, complete.ErrDetail)
+	}
+}

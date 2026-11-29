@@ -1,8 +1,8 @@
 # AGENTS.md — agbridge tool usage for AI assistants
 
-> **agbridge v0.0.2 — invoked as a CLI subprocess.** No MCP server, no
-> daemon process on the AI host. Each call spawns `agbridge <subcommand>`,
-> which dials the gateway, runs one tool, and exits.
+> **agbridge runs as a CLI subprocess.** Each remote call spawns
+> `agbridge <subcommand>`, which dials the gateway, runs one operation,
+> and exits.
 
 This file is meant to be read by an AI client (Claude, Codex, Cline, …)
 at session start so it knows how to use the agbridge CLI.
@@ -14,12 +14,13 @@ they operate on a **remote machine** (the daemon host) — not the host
 you were spawned on. Treat them as a thin RPC into someone else's
 filesystem and shell.
 
-- File paths in CLI args refer to the **daemon's** filesystem.
+- Remote paths refer to the **daemon's** filesystem. The local side of
+  `get` or `put` and the argument to `write --from-file` use local paths.
 - `agbridge exec` runs in the **daemon's** shell, not yours.
-- The daemon may have a path allowlist; calls outside it fail with
-  `path_forbidden` immediately — don't retry without a different path.
+- The daemon system account's file permissions control access.
+  `agbridge cd` changes the base for relative remote paths.
 - Run `agbridge ai-help` for a compact cheat sheet, or `agbridge caps`
-  to inspect the daemon's allowlists / version / sandbox.
+  to inspect the daemon's initial working directory and capabilities.
 
 ## Global flags
 
@@ -39,58 +40,87 @@ Errors are always single-line JSON on stderr regardless of `--json`:
 ### Reading
 
 - `agbridge cat <path> [--offset N] [--limit N]` — pull text/binary to
-  stdout. Returns content + sha256 in `--json` mode. **10 MB inline
-  cap.** For larger files use `--offset`+`--limit` for partial reads,
-  or `agbridge get` for streaming.
+  stdout. **10 MB inline cap.** For larger files use `--offset`+`--limit`
+  for partial reads, or `agbridge get` for streaming. In `--json` mode,
+  valid UTF-8 files return `{_schema, path, size, sha256, content}` while
+  non-UTF-8 binary files return
+  `{_schema, path, size, sha256, binary: true, encoding: "base64", content_b64}`
+  (avoiding UTF-8 replacement corruption).
 - `agbridge ls <path> [-R] [--depth N]` — directory listing. Cheap.
 - `agbridge stat <path>` — single-path metadata.
-- `agbridge grep <pattern> [<path>] [--ignore-case] [--glob ...]` —
-  pure-Go content search across files. Prefer this over
-  `agbridge exec -- grep` — faster, predictable schema, no shell
-  quoting.
+- `agbridge grep <pattern> [<path>] [-F|--literal] [--ignore-case] [--glob ...] [--max-results N]` —
+  pure-Go content search across files. Treats `<pattern>` as an RE2 regex
+  by default; pass `-F` / `--literal` for fixed-string matching (safe when
+  searching metacharacters like `[`, `(`, `*`, `.`). `--glob` supports
+  `**` patterns (e.g. `**/*.go`, `src/**/test_*.py`), and search skips
+  `.git`, `.agbridge-backups`, `*.bak.*`, `node_modules`, and `vendor` by
+  default. Prefer this over `agbridge exec -- grep` — faster, predictable
+  schema, no shell quoting. In `--json` mode, returns:
+  `{_schema: 1, pattern, path, results: [{file, line, column, snippet}], total_matched, total_files_searched, truncated, duration_ms}`.
 
 ### Writing
 
 - `agbridge write <path> --content "..."` or
   `agbridge write <path> --from-file /local/path` — atomic write (temp
-  + rename). **10 MB content cap.** Use `--content` for short literal
-  text; use `--from-file` to upload bytes already on disk.
+  + rename). **10 MB content cap.** **Requires the remote parent directory
+  to exist** (returns `not_found` if missing; use `agbridge put` if you
+  need missing parent directories created automatically). Use `--content`
+  for short literal text; use `--from-file` to upload bytes already on disk.
 - `agbridge edit <path> --old "<s>" --new "<s>"` — partial edit. Daemon
-  keeps an auto-GC'd backup, so you can iterate safely.
-  `--replace-all` flips from "exactly one match" to "all occurrences".
+  stores up to 5 auto-GC'd pre-edit snapshots in a hidden per-directory
+  `.agbridge-backups/` folder (excluded from `grep`) and returns
+  `backup_path` when written, so you can iterate safely without polluting
+  the working tree. `--replace-all` flips from "exactly one match" to
+  "all occurrences".
 
 ### Transfer
 
-- `agbridge put <local> <remote> [--mode 0644]` — bridge → daemon. The
-  bytes never appear in the CLI args; only the two paths do.
+- `agbridge put <local> <remote> [--mode 0644]` — bridge → daemon.
+  **Automatically creates missing remote parent directories** (`mkdir -p`
+  semantics). The bytes never appear in the CLI args; only the two paths do.
 - `agbridge get <remote> <local>` — daemon → bridge. Streams to disk,
-  no inline content size cap on the call.
+  checks the size and SHA-256, and replaces the local file after validation
+  (rejecting existing local directories up front). `get` and `put` allow
+  files up to 1 GiB.
+- `write` and `put` preserve the existing regular file's permission bits
+  by default (`write` creates new files with `0600`, `put` with `0644`).
+  Supply an octal `--mode` to set them explicitly.
 
 ### Execution
 
 - `agbridge exec [--cwd PATH] [--env K=V]... [--exec-timeout MS] -- <cmd> [args...]`
-  — single command, blocking, 10 MB stdout/stderr cap, own process
-  group, SIGKILL on timeout.
+  — single command, blocking, 1 MiB cap per output stream, own process
+  group, SIGKILL on timeout. Only `--env` names listed in the daemon's
+  `env_allowlist` are forwarded; filtered names are surfaced on stderr in
+  human mode and in the `dropped_env` array in `--json` mode
+  (`{_schema, stdout, stderr, exitcode, duration_ms, truncated, dropped_env?}`).
 
-Note: long-running servers, watchers, port forwarding, and tail-followers
-(`background_exec`, `port_forward`, `kill_process`) are **not available
-in v0.0.2**. They need a long-lived local process and are planned for
-v0.0.3 via an optional local daemon mode.
+Long-running servers, watchers, and port forwarding need a stateful client.
 
-### Discovery and target selection
+### Discovery, diagnostics, and target selection
 
-- `agbridge status` — quick "can I reach the gateway / handshake works?"
-  check. Prints handshake latency.
+- `agbridge status` — lightweight non-blocking gateway probe
+  (`StatusOnly`). Checks bridge authentication, target daemon online
+  status, whether the daemon currently holds an active lease (`busy`),
+  and `last_pong_age_ms` **without contending on the daemon's exclusive
+  session lease** (will not fail with `daemon_busy` while another command
+  is running).
+- `agbridge doctor` — non-destructive 5-stage HTTPS reachability and
+  certificate-pin probe (`dns_resolve`, `tcp_connect`, `tls_handshake`,
+  `cert_pin`, `http_reachable`) from local `state.json`. Supports `--json`
+  (`{_schema, ok, role, gateway, tls_mode, steps}`).
 - `agbridge targets` — list daemon targets known to local state.
 - `agbridge config use <name>` — set the default target so later calls
   can omit `-t`.
-- `agbridge caps` — show the daemon's allowed paths, env allowlist,
-  forbidden ports, version. Useful before assuming a path or env var
-  works.
+- `agbridge caps` — show the daemon's initial working directory, exec
+  configuration, environment allowlist, version, and file limit.
+- `agbridge pwd` — show the current remote working directory.
+- `agbridge cd <path>` — change the remote working directory (follows
+  symlinks to directories).
 
 ## Key behaviours you should bake in
 
-1. **10 MB inline cap on `cat`, `write`, and `exec` stdout/stderr.**
+1. **10 MB inline cap on `cat` and `write`.**
    If you don't know the file size, default to `agbridge get` (streams
    to disk) instead of `agbridge cat`.
 2. **`--offset`/`--limit` exist on `cat`.** Use them when you only need
@@ -98,19 +128,23 @@ v0.0.3 via an optional local daemon mode.
 3. **Errors are typed**, in the stderr JSON's `code`:
    - `bad_payload` — your args are wrong (path empty, offset negative,
      missing `--old` on `edit`, …). Don't retry blindly; fix the arg.
-   - `path_forbidden` — outside the daemon's allowlist. Don't retry
-     with the same path; pick a path inside the allowlist (run
-     `agbridge caps` for the list).
    - `not_found` — file/dir doesn't exist. Verify with
      `agbridge ls <parent>`.
    - `exceeds_max_size` — hit a 10 MB cap. Use `agbridge get` instead
      of `cat`, or split with `--offset`+`--limit`.
-   - `network_lost` — transport hiccup. `retry_safe:true`. Safe to
-     retry once; if it keeps failing, surface to user.
+   - `network_lost` — connection interrupted. Check `retry_safe`
+     before repeating the operation.
+   - `daemon_busy` — another invocation owns the target daemon.
+     Wait for it to finish or back off before retrying.
+     Calls to different targets can overlap.
    - `handshake_failed` — couldn't reach or handshake with the gateway.
      Check `agbridge status`.
-   - `timeout` — `exec` hit `--exec-timeout`. Raise it or break the job
+   - `exec_timeout` — `exec` hit `--exec-timeout`. Raise it or break the job
      into smaller chunks.
+
+The CLI stores the remote working directory separately for each target.
+`exec` captures up to 1 MiB per stream and reports `truncated: true` in
+JSON if it drops output.
 
 ## Token-saving priorities
 
@@ -199,13 +233,19 @@ just ask. Don't silently pick.
 ## Things that will surprise you
 
 - **`exec` in default mode passes remote stdout/stderr through to your
-  local stdout/stderr but does NOT propagate the remote exit code.** If
-  you care about exit status, use `--json` and read the `exitcode`
-  field.
-- **Empty `grep` matches return `matches: []`, not `null`** in `--json`
-  mode — safe to iterate.
+  local stdout/stderr and ALWAYS exits `0` locally when remote
+  transport/execution completes — it does NOT propagate a non-zero remote
+  exit code.** Callers that need to check whether the remote command
+  exited `0` MUST pass `--json` and inspect the `"exitcode"` field.
+- **Empty `grep` matches return `results: []`, not `null`** in `--json`
+  mode — safe to iterate. Pass `-F` / `--literal` when searching literal
+  strings containing regex metacharacters.
+- **`write` requires the parent directory to exist (`not_found` if
+  missing), whereas `put` automatically creates missing parent
+  directories.**
 - **`edit` defaults to requiring exactly one match** of `--old`. Pass
-  `--replace-all` if the substring appears multiple times.
+  `--replace-all` if the substring appears multiple times. Backups go to
+  `.agbridge-backups/` (hidden from `grep`).
 - **`agbridge` itself is one-shot.** Every call re-dials and
   re-handshakes. There's no persistent session to manage; just call
   what you need.
@@ -214,20 +254,14 @@ just ask. Don't silently pick.
 
 - The file is **small** and **already on the AI client's host**. Use
   your local fs tool — saves a round-trip and a TLS handshake.
-- You need to run something **interactive** (REPL, ncurses, etc.).
-  `exec` is non-interactive only; a v0.0.3 stateful tool is planned.
-- You need to **keep a long-running process alive across calls**.
-  Not supported in v0.0.2 (deferred to v0.0.3).
-- You need to **forward a TCP port to the daemon's network**. Not
-  supported in v0.0.2 (deferred to v0.0.3).
+- You need an interactive terminal, a persistent background process,
+  or TCP port forwarding. Those operations need a stateful client.
 
 ## If something goes wrong
 
-- Daemon side: error responses include enough detail to debug (allowed
-  paths in `path_forbidden`, the literal exit code in `exec` failures).
-  Read them carefully before retrying.
-- Transport side: `network_lost` and `handshake_failed` are recoverable
-  (`retry_safe:true`); everything else means you need to change your
-  call.
+- Use the error's `code` and `message` to diagnose the failure.
+  Check filesystem permissions on the daemon host for file access errors.
+- Use the returned `retry_safe` field to decide whether to repeat a
+  failed operation.
 - If `agbridge status` fails, check the gateway URL in `agbridge config
   show` and run `agbridge doctor`.

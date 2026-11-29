@@ -1,6 +1,9 @@
 package gateway
 
 import (
+	"encoding/json"
+	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -149,5 +152,88 @@ func TestTokenList(t *testing.T) {
 	got := store.List()
 	if len(got) != 2 {
 		t.Fatalf("expected 2 tokens, got %d", len(got))
+	}
+}
+
+func TestTokenHashedAtRestNoPlaintextOnDisk(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "tokens.json")
+	store, err := NewTokenStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, err := store.Issue(TokenRequest{Role: "daemon", Name: "lab01", TTL: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), tok.Token) {
+		t.Fatalf("plaintext token %q leaked into tokens.json: %s", tok.Token, string(raw))
+	}
+	if !strings.Contains(string(raw), "sha256:") {
+		t.Fatalf("expected sha256 token_hash on disk, got: %s", string(raw))
+	}
+	listed := store.List()
+	if len(listed) != 1 || listed[0].Token != "" || !strings.HasPrefix(listed[0].DisplayPrefix(), "et_") {
+		t.Fatalf("unexpected listed token: %+v", listed)
+	}
+}
+
+func TestTokenLegacyPlaintextEntryCompatibleAndUpgraded(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "tokens.json")
+	legacyPlain := "et_LEGACYPLAINTEXTTOKEN123456"
+	legacyMap := map[string]*Token{
+		legacyPlain: {
+			Token:     legacyPlain,
+			Role:      "bridge",
+			Name:      "legacy-laptop",
+			Target:    "lab01",
+			ExpiresAt: time.Now().Add(time.Hour),
+		},
+	}
+	b, _ := json.Marshal(legacyMap)
+	if err := os.WriteFile(path, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewTokenStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.Consume(legacyPlain)
+	if err != nil {
+		t.Fatalf("Consume legacy token: %v", err)
+	}
+	if len(got.Targets) != 1 || got.Targets[0] != "lab01" {
+		t.Fatalf("legacy Target not normalized into Targets: %+v", got)
+	}
+	after, _ := os.ReadFile(path)
+	if strings.Contains(string(after), legacyPlain) {
+		t.Fatalf("legacy plaintext token was not scrubbed on flush: %s", string(after))
+	}
+}
+
+func TestTokenConsumeWithCheckPreservesTokenOnFailure(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "tokens.json")
+	s1, _ := NewTokenStore(path)
+	s2, _ := NewTokenStore(path)
+
+	tok, err := s1.Issue(TokenRequest{Role: "daemon", Name: "lab", TTL: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Sibling store s2 must see tok via reloadLocked() inside List().
+	if len(s2.List()) != 1 {
+		t.Fatalf("sibling store List() did not reload tokens.json")
+	}
+
+	sentinel := errors.New("precheck failed")
+	if _, err := s2.ConsumeWithCheck(tok.Token, func(*Token) error { return sentinel }); !errors.Is(err, sentinel) {
+		t.Fatalf("got %v, want sentinel", err)
+	}
+	// Token must still be usable after failed check!
+	if _, err := s2.ConsumeWithCheck(tok.Token, func(*Token) error { return nil }); err != nil {
+		t.Fatalf("expected token to remain unconsumed after failed check, got: %v", err)
 	}
 }

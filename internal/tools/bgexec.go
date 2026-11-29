@@ -2,15 +2,17 @@ package tools
 
 import (
 	"bufio"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"sort"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/pw0rld/agbridge/internal/bgproto"
@@ -21,8 +23,17 @@ import (
 const BgBufferCap = 1 << 20 // 1 MiB per stream
 
 // BgIdleGC is how long a finished process stays in the registry before
-// being garbage-collected. Tunable per-deployment if needed.
+// being garbage-collected by default.
 const BgIdleGC = 1 * time.Hour
+
+// BgDefaultGCInterval is the default tick cadence for GCLoop when interval <= 0.
+const BgDefaultGCInterval = 5 * time.Minute
+
+// BgDefaultMaxRunning caps concurrent active background processes per daemon.
+const BgDefaultMaxRunning = 32
+
+// BgDefaultMaxRetained caps finished background processes retained in memory.
+const BgDefaultMaxRetained = 128
 
 // bgBuffer is a fixed-cap append-with-drop buffer. Tracks total bytes
 // ever written so callers can request "give me everything since byte
@@ -76,7 +87,6 @@ func (b *bgBuffer) Tail(n int) ([]byte, int64, bool) {
 	if n <= 0 || len(b.data) == 0 {
 		return nil, b.written, false
 	}
-	// scan backward counting newlines
 	cnt := 0
 	for i := len(b.data) - 1; i >= 0; i-- {
 		if b.data[i] == '\n' {
@@ -108,26 +118,57 @@ type BgProcess struct {
 
 	mu           sync.Mutex
 	state        string // "running" | "exited" | "killed" | "failed"
+	reaped       bool   // true once cmd.Wait() has reaped the OS child
 	exitcode     int
 	endedAt      time.Time
 	lastOutputAt time.Time
 	done         chan struct{}
 }
 
-// BgRegistry holds in-flight + recently-finished processes. Concurrency-
-// safe.
-type BgRegistry struct {
-	mu        sync.Mutex
-	processes map[string]*BgProcess
-	idleGC    time.Duration
+// BgRegistryOptions configures lifecycle and capacity bounds on BgRegistry.
+type BgRegistryOptions struct {
+	IdleGC      time.Duration
+	MaxRunning  int
+	MaxRetained int
 }
 
-// NewBgRegistry creates an empty registry. Caller can optionally start
-// a GC goroutine via go reg.GCLoop(ctx).
+// BgRegistry holds in-flight + recently-finished processes. Concurrency-safe.
+// Lock ordering: always acquire r.mu BEFORE p.mu, never the reverse.
+type BgRegistry struct {
+	mu          sync.Mutex
+	processes   map[string]*BgProcess
+	starting    int
+	idleGC      time.Duration
+	maxRunning  int
+	maxRetained int
+}
+
+// NewBgRegistry creates an empty registry with default limits
+// (32 running, 128 retained, 1h idle GC TTL).
 func NewBgRegistry() *BgRegistry {
+	return NewBgRegistryWithOptions(BgRegistryOptions{})
+}
+
+// NewBgRegistryWithOptions creates an empty registry with custom bounds.
+// Zero or negative fields fall back to package defaults.
+func NewBgRegistryWithOptions(opts BgRegistryOptions) *BgRegistry {
+	idle := opts.IdleGC
+	if idle <= 0 {
+		idle = BgIdleGC
+	}
+	maxRun := opts.MaxRunning
+	if maxRun <= 0 {
+		maxRun = BgDefaultMaxRunning
+	}
+	maxRet := opts.MaxRetained
+	if maxRet <= 0 {
+		maxRet = BgDefaultMaxRetained
+	}
 	return &BgRegistry{
-		processes: make(map[string]*BgProcess),
-		idleGC:    BgIdleGC,
+		processes:   make(map[string]*BgProcess),
+		idleGC:      idle,
+		maxRunning:  maxRun,
+		maxRetained: maxRet,
 	}
 }
 
@@ -156,21 +197,38 @@ func (r *BgRegistry) StartBg(req bgproto.BgExecRequest, execEnabled bool, envAll
 		}
 	}
 
+	if !r.reserveRunningSlot() {
+		return bgproto.BgExecResponse{
+			Action:    "start",
+			Err:       "resource_exhausted",
+			ErrDetail: fmt.Sprintf("maximum concurrent background processes (%d) reached", r.maxRunning),
+		}
+	}
+	releaseSlot := func() {
+		r.mu.Lock()
+		r.starting--
+		r.mu.Unlock()
+	}
+
+	env, _ := buildEnv(envAllowlist, req.Env)
 	cmd := exec.Command(req.Cmd, req.Args...)
 	cmd.Dir = req.Cwd
-	cmd.Env = buildEnv(envAllowlist, req.Env)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Env = env
+	configureProcGroup(cmd)
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
+		releaseSlot()
 		return bgproto.BgExecResponse{Action: "start", Err: "spawn_failed", ErrDetail: err.Error()}
 	}
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
+		releaseSlot()
 		return bgproto.BgExecResponse{Action: "start", Err: "spawn_failed", ErrDetail: err.Error()}
 	}
 
 	if err := cmd.Start(); err != nil {
+		releaseSlot()
 		return bgproto.BgExecResponse{Action: "start", Err: "spawn_failed", ErrDetail: err.Error()}
 	}
 
@@ -189,22 +247,34 @@ func (r *BgRegistry) StartBg(req bgproto.BgExecRequest, execEnabled bool, envAll
 	}
 
 	r.mu.Lock()
+	r.starting--
 	r.processes[proc.ID] = proc
+	r.evictExcessRetainedLocked()
 	r.mu.Unlock()
 
-	// pump stdout/stderr -> ring buffers (also stamp lastOutputAt)
-	go pump(stdout, proc.Stdout, proc)
-	go pump(stderr, proc.Stderr, proc)
-
-	// wait for exit, mark state
+	var ioWg sync.WaitGroup
+	ioWg.Add(2)
 	go func() {
+		defer ioWg.Done()
+		pump(stdout, proc.Stdout, proc)
+	}()
+	go func() {
+		defer ioWg.Done()
+		pump(stderr, proc.Stderr, proc)
+	}()
+
+	// Drain stdout/stderr before cmd.Wait() closes pipes, then record exit state.
+	go func() {
+		ioWg.Wait()
 		err := cmd.Wait()
 		proc.mu.Lock()
+		proc.reaped = true
 		proc.endedAt = time.Now()
 		if proc.state == "killed" {
-			// keep
+			// preserve "killed"
 		} else if err != nil {
-			if ee, ok := err.(*exec.ExitError); ok {
+			var ee *exec.ExitError
+			if errors.As(err, &ee) {
 				proc.state = "exited"
 				proc.exitcode = ee.ExitCode()
 			} else {
@@ -217,6 +287,10 @@ func (r *BgRegistry) StartBg(req bgproto.BgExecRequest, execEnabled bool, envAll
 		}
 		close(proc.done)
 		proc.mu.Unlock()
+
+		r.mu.Lock()
+		r.evictExcessRetainedLocked()
+		r.mu.Unlock()
 	}()
 
 	return bgproto.BgExecResponse{
@@ -226,6 +300,25 @@ func (r *BgRegistry) StartBg(req bgproto.BgExecRequest, execEnabled bool, envAll
 		State:     "running",
 		StartedAt: proc.StartedAt.Unix(),
 	}
+}
+
+func (r *BgRegistry) reserveRunningSlot() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	running := r.starting
+	for _, p := range r.processes {
+		p.mu.Lock()
+		alive := !p.reaped && p.state == "running"
+		p.mu.Unlock()
+		if alive {
+			running++
+		}
+	}
+	if r.maxRunning > 0 && running >= r.maxRunning {
+		return false
+	}
+	r.starting++
+	return true
 }
 
 func pump(src io.ReadCloser, dst *bgBuffer, proc *BgProcess) {
@@ -299,7 +392,6 @@ func (r *BgRegistry) Logs(req bgproto.BgExecRequest) bgproto.BgExecResponse {
 		outBytes, outOff, outTrunc = proc.Stdout.SinceOffset(req.SinceOffset)
 		errBytes, errOff, errTrunc = proc.Stderr.SinceOffset(req.SinceOffset)
 	}
-	// NextOffset is max of out/err totals so a single counter advances both.
 	next := outOff
 	if errOff > next {
 		next = errOff
@@ -315,45 +407,88 @@ func (r *BgRegistry) Logs(req bgproto.BgExecRequest) bgproto.BgExecResponse {
 	}
 }
 
+func normalizeBgSignal(raw string) (string, bool) {
+	switch strings.ToUpper(raw) {
+	case "", "TERM":
+		return "TERM", true
+	case "KILL":
+		return "KILL", true
+	case "INT":
+		return "INT", true
+	default:
+		return "", false
+	}
+}
+
 // Kill sends a signal to the process group. Default SIGTERM; "KILL" or
-// "INT" also supported.
+// "INT" also supported. Acquires proc.mu and verifies proc.state == "running"
+// before signaling to prevent PID-reuse races after cmd.Wait() reaps the child.
 func (r *BgRegistry) Kill(req bgproto.BgExecRequest) bgproto.BgExecResponse {
 	proc, ok := r.lookup(req.ProcessID)
 	if !ok {
 		return bgproto.BgExecResponse{Action: "kill", Err: "not_found",
 			ErrDetail: "no process named " + req.ProcessID}
 	}
-	sig := syscall.SIGTERM
-	switch strings.ToUpper(req.Signal) {
-	case "KILL":
-		sig = syscall.SIGKILL
-	case "INT":
-		sig = syscall.SIGINT
-	case "", "TERM":
-		sig = syscall.SIGTERM
-	default:
+	sigName, ok := normalizeBgSignal(req.Signal)
+	if !ok {
 		return bgproto.BgExecResponse{Action: "kill", Err: "bad_payload",
 			ErrDetail: "signal must be TERM, KILL, or INT"}
 	}
+
+	proc.mu.Lock()
 	if proc.Process == nil {
+		proc.mu.Unlock()
 		return bgproto.BgExecResponse{Action: "kill", Err: "already_exited"}
 	}
-	// Target the process group so children of e.g. "npm run dev" also die.
-	if err := syscall.Kill(-proc.Process.Pid, sig); err != nil {
-		// On race with natural exit, kill(2) returns ESRCH.
-		// Surface as already_exited rather than failing.
-		proc.mu.Lock()
-		st := proc.state
+	if proc.state != "running" || proc.reaped {
 		proc.mu.Unlock()
-		if st != "running" {
+		return statusFrom(proc, "kill")
+	}
+	err := killProcGroup(proc.Process, sigName)
+	if err != nil {
+		if errors.Is(err, os.ErrProcessDone) {
+			proc.mu.Unlock()
+			<-proc.done
 			return statusFrom(proc, "kill")
 		}
+		proc.mu.Unlock()
 		return bgproto.BgExecResponse{Action: "kill", Err: "kill_failed", ErrDetail: err.Error()}
 	}
-	proc.mu.Lock()
 	proc.state = "killed"
 	proc.mu.Unlock()
 	return statusFrom(proc, "kill")
+}
+
+// KillAll terminates all un-reaped background process groups cleanly and waits
+// briefly for them to exit. Intended for daemon shutdown.
+func (r *BgRegistry) KillAll() {
+	r.mu.Lock()
+	procs := make([]*BgProcess, 0, len(r.processes))
+	for _, p := range r.processes {
+		procs = append(procs, p)
+	}
+	r.mu.Unlock()
+
+	var waitChs []<-chan struct{}
+	for _, proc := range procs {
+		proc.mu.Lock()
+		if !proc.reaped && proc.Process != nil {
+			_ = killProcGroup(proc.Process, "KILL")
+			proc.state = "killed"
+			waitChs = append(waitChs, proc.done)
+		}
+		proc.mu.Unlock()
+	}
+
+	deadline := time.NewTimer(3 * time.Second)
+	defer deadline.Stop()
+	for _, ch := range waitChs {
+		select {
+		case <-ch:
+		case <-deadline.C:
+			return
+		}
+	}
 }
 
 // List returns a one-line snapshot per registered process.
@@ -387,30 +522,82 @@ func (r *BgRegistry) lookup(id string) (*BgProcess, bool) {
 	return p, ok
 }
 
-// GC drops finished processes idle longer than r.idleGC. Caller is
-// expected to invoke periodically (e.g. ticker every 5 minutes).
+// GCLoop periodically sweeps finished processes older than ttl and enforces
+// the retained exited-process cap until ctx is cancelled.
+func (r *BgRegistry) GCLoop(ctx context.Context, interval, ttl time.Duration) {
+	if interval <= 0 {
+		interval = BgDefaultGCInterval
+	}
+	if ttl <= 0 {
+		ttl = r.idleGC
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			r.gcWithTTL(ttl)
+		}
+	}
+}
+
+// GC drops finished processes idle longer than r.idleGC and enforces
+// r.maxRetained.
 func (r *BgRegistry) GC() (removed []string) {
+	return r.gcWithTTL(r.idleGC)
+}
+
+func (r *BgRegistry) gcWithTTL(ttl time.Duration) (removed []string) {
+	if ttl <= 0 {
+		ttl = r.idleGC
+	}
 	now := time.Now()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for id, p := range r.processes {
 		p.mu.Lock()
-		isDone := p.state != "running"
-		idle := !p.endedAt.IsZero() && now.Sub(p.endedAt) > r.idleGC
+		isDone := p.reaped || p.state != "running"
+		idle := !p.endedAt.IsZero() && now.Sub(p.endedAt) > ttl
 		p.mu.Unlock()
 		if isDone && idle {
 			delete(r.processes, id)
 			removed = append(removed, id)
 		}
 	}
-	return
+	removed = append(removed, r.evictExcessRetainedLocked()...)
+	return removed
 }
 
-// helper: build env (same shape as tools/exec.go buildEnv). Re-implement
-// here to avoid taking dependency on that file's private symbol.
-//
-// buildEnv is in exec.go; this file uses the same package, so it's already
-// in scope.
-//
-// (keeping this comment as a breadcrumb in case the helper moves.)
-var _ = fmt.Sprintf
+func (r *BgRegistry) evictExcessRetainedLocked() (removed []string) {
+	if r.maxRetained <= 0 {
+		return nil
+	}
+	type finishedEntry struct {
+		id      string
+		endedAt time.Time
+	}
+	var finished []finishedEntry
+	for id, p := range r.processes {
+		p.mu.Lock()
+		done := p.reaped && !p.endedAt.IsZero()
+		ended := p.endedAt
+		p.mu.Unlock()
+		if done {
+			finished = append(finished, finishedEntry{id: id, endedAt: ended})
+		}
+	}
+	if len(finished) <= r.maxRetained {
+		return nil
+	}
+	sort.Slice(finished, func(i, j int) bool {
+		return finished[i].endedAt.Before(finished[j].endedAt)
+	})
+	excess := len(finished) - r.maxRetained
+	for i := 0; i < excess; i++ {
+		delete(r.processes, finished[i].id)
+		removed = append(removed, finished[i].id)
+	}
+	return removed
+}

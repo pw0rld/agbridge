@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"sync"
-	"sync/atomic"
 
 	"github.com/pw0rld/agbridge/internal/auth"
 	"github.com/pw0rld/agbridge/internal/config"
@@ -18,23 +17,19 @@ import (
 )
 
 // maxBufferedOutput is the inline content cap for read_file and
-// download (without dest_path). var (not const) so smoke tests can
-// lower it; do not mutate at runtime in production.
+// download (without dest_path). var (not const) so tests can lower it;
+// do not mutate at runtime in production.
 var maxBufferedOutput int64 = 10 << 20
 
-// errNoConn signals that no live connection is attached to the router —
-// e.g. the dial path hasn't completed yet, or the supervisor cleared the
-// conn in a reconnect window. Handlers translate this to network_lost.
+// errNoConn signals that no live connection is attached to the router.
+// Handlers translate this to network_lost.
 var errNoConn = errors.New("cliclient: no active connection")
 
 // Router is the bridge-side connection multiplexer used by Client.
 // Each Invoke() builds one Router bound to one wss.Conn for the
 // lifetime of that call. The runReader goroutine demuxes Route frames
-// by ReqID into pending channels; handlers register a channel before
-// they call sendInner and unregister on return.
-//
-// Mirrors the lowercase router in cmd/agbridge/bridge.go for now.
-// Phase 4 (v0.0.2 finish) will delete that one and leave only this.
+// by ReqID into pending channels; typed handlers register a channel
+// before calling sendInner and unregister on return.
 type Router struct {
 	ctx       context.Context
 	apiKey    []byte
@@ -45,16 +40,11 @@ type Router struct {
 
 	mu        sync.Mutex
 	conn      *wss.Conn
-	session   *e2e.Session // active E2E session (nil before handshake / after disconnect)
+	session   *e2e.Session // active E2E session (nil before handshake / when disabled)
 	sessionID [8]byte      // bound to session
 	pending   map[string]chan proto.Frame
 
-	// evicted is set when the gateway tells us a newer bridge with the
-	// same identity has taken over (errFrame "session_replaced"). The
-	// CLI variant has no supervisor loop, but we keep the flag and the
-	// markIfEvicted/wasEvicted helpers so wire behaviour matches the
-	// long-running bridge byte-for-byte.
-	evicted atomic.Bool
+	terminal *proto.Frame
 
 	// sendMu serializes Encrypt + WSS Send so nonce consumption matches
 	// wire order. noise.CipherState.Encrypt is not concurrent-safe, and
@@ -92,21 +82,6 @@ func NewRouter(ctx context.Context, conn *wss.Conn, apiKey []byte, cfg *config.B
 	return r, nil
 }
 
-// markIfEvicted flips the evicted flag if f is the gateway's eviction
-// signal. Returns true if it matched.
-func (r *Router) markIfEvicted(f proto.Frame) bool {
-	if f.Type == proto.FrameTypeError && string(f.Payload) == "session_replaced" {
-		r.evicted.Store(true)
-		return true
-	}
-	return false
-}
-
-// wasEvicted reports whether this router has ever been displaced by a
-// newer bridge with the same identity. Kept for parity with the long-
-// running bridge supervisor; the CLI doesn't loop on this signal.
-func (r *Router) wasEvicted() bool { return r.evicted.Load() }
-
 // currentConn returns the live wss.Conn under lock.
 func (r *Router) currentConn() *wss.Conn {
 	r.mu.Lock()
@@ -114,22 +89,11 @@ func (r *Router) currentConn() *wss.Conn {
 	return r.conn
 }
 
-// replaceConn swaps in newConn and closes every pending call channel so
-// the in-flight handler returns network_lost. The CLI Client never
-// calls this in steady state (one-shot lifecycle), but keeping it
-// preserves the surface area for tests that exercise reconnect paths.
-func (r *Router) replaceConn(newConn *wss.Conn) {
+// hasSession reports whether a Noise E2E session is installed.
+func (r *Router) hasSession() bool {
 	r.mu.Lock()
-	old := r.pending
-	r.pending = make(map[string]chan proto.Frame)
-	r.conn = newConn
-	// On disconnect, throw away E2E session keys (forward secrecy).
-	r.session = nil
-	r.sessionID = [8]byte{}
-	r.mu.Unlock()
-	for _, ch := range old {
-		close(ch)
-	}
+	defer r.mu.Unlock()
+	return r.session != nil
 }
 
 // installSession attaches an E2E session to the current connection.
@@ -204,39 +168,54 @@ func (r *Router) decodeInbound(payload []byte) (proto.Frame, error) {
 }
 
 // send writes f via the current conn. Returns errNoConn if there's no
-// live connection (in a reconnect window).
+// live connection.
 func (r *Router) send(ctx context.Context, f proto.Frame) error {
 	conn := r.currentConn()
 	if conn == nil {
 		return errNoConn
 	}
-	return conn.Send(ctx, f)
+	if err := conn.Send(ctx, f); err != nil {
+		return r.connectionError(err)
+	}
+	return nil
 }
 
 // runReader dispatches every inner frame by its ReqID until the conn
-// dies or ctx cancels. Caller (Client.dial) starts this goroutine after
-// Hello+Noise complete; Client.Close cancels ctx to wind it down.
+// dies, E2E authentication fails, or ctx cancels. Caller (Client.dial)
+// starts this goroutine after Hello+Noise complete; Client.Close cancels
+// ctx to wind it down.
 func (r *Router) runReader() {
 	conn := r.currentConn()
 	if conn == nil {
+		r.finish(transportError("network_lost", errNoConn))
 		return
 	}
+	defer conn.Close()
 	for {
 		f, err := conn.Recv(r.ctx)
 		if err != nil {
+			code := "network_lost"
+			if errors.Is(r.ctx.Err(), context.DeadlineExceeded) {
+				code = "timeout"
+			}
+			r.finish(transportError(code, err))
 			return
 		}
-		if r.markIfEvicted(f) {
-			// Set the flag and keep reading; the gateway is about to
-			// close the conn, so the next Recv will return.
-			continue
+		if f.Type == proto.FrameTypeError {
+			r.finish(f)
+			return
 		}
 		if f.Type != proto.FrameTypeRoute {
 			continue
 		}
 		inner, err := r.decodeInbound(f.Payload)
 		if err != nil {
-			continue
+			if r.hasSession() {
+				r.finish(transportError("bad_mac", err))
+				return
+			}
+			r.finish(transportError("protocol_error", err))
+			return
 		}
 		r.mu.Lock()
 		ch, ok := r.pending[inner.ReqID]
@@ -245,17 +224,94 @@ func (r *Router) runReader() {
 			select {
 			case ch <- inner:
 			case <-r.ctx.Done():
+				r.finish(transportError("network_lost", r.ctx.Err()))
 				return
 			}
 		}
 	}
 }
 
+func frameError(f proto.Frame) errcode.Error {
+	code, detail := errcode.DecodeFramePayload(f.Payload)
+	if detail == "" {
+		detail = code
+	}
+	return errcode.New(code, detail)
+}
+
+func toolFrameError(op string, f proto.Frame) errcode.Error {
+	code, detail := errcode.DecodeFramePayload(f.Payload)
+	msg := op + ": " + code
+	if detail != "" {
+		msg = msg + " (" + detail + ")"
+	}
+	return errcode.New(code, msg)
+}
+
+func requestContextError(ctx context.Context) errcode.Error {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return errcode.New("timeout", ctx.Err().Error())
+	}
+	return errcode.New("canceled", ctx.Err().Error())
+}
+
+func networkError(err error) errcode.Error {
+	var typed errcode.Error
+	if errors.As(err, &typed) {
+		return typed
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return errcode.New("timeout", err.Error())
+	}
+	if errors.Is(err, context.Canceled) {
+		return errcode.New("canceled", err.Error())
+	}
+	return errcode.New("network_lost", err.Error())
+}
+
+func (r *Router) connectionError(fallback error) errcode.Error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.terminal != nil {
+		return frameError(*r.terminal)
+	}
+	return networkError(fallback)
+}
+
+func (r *Router) closedCallError() errcode.Error {
+	return r.connectionError(errNoConn)
+}
+
+func transportError(code string, err error) proto.Frame {
+	return proto.Frame{Type: proto.FrameTypeError, Payload: errcode.EncodeFramePayload(code, err.Error())}
+}
+
+// finish runs on the reader, the only producer for these reply channels.
+// Preserve any replies already buffered and never wait on a consumer here.
+func (r *Router) finish(f proto.Frame) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.terminal = &f
+	for id, ch := range r.pending {
+		select {
+		case ch <- f:
+		default:
+		}
+		close(ch)
+		delete(r.pending, id)
+	}
+}
+
 func (r *Router) registerCall(reqID string) <-chan proto.Frame {
 	ch := make(chan proto.Frame, 64)
 	r.mu.Lock()
-	r.pending[reqID] = ch
-	r.mu.Unlock()
+	defer r.mu.Unlock()
+	if r.terminal != nil {
+		ch <- *r.terminal
+		close(ch)
+	} else {
+		r.pending[reqID] = ch
+	}
 	return ch
 }
 
@@ -263,35 +319,6 @@ func (r *Router) unregisterCall(reqID string) {
 	r.mu.Lock()
 	delete(r.pending, reqID)
 	r.mu.Unlock()
-}
-
-// registerStream / unregisterStream are aliases reserved for future
-// stream-style tools (port_forward family). Kept symmetric with the
-// cmd/agbridge router so the porting story stays mechanical.
-func (r *Router) registerStream(streamID string) <-chan proto.Frame {
-	return r.registerCall(streamID)
-}
-
-func (r *Router) unregisterStream(streamID string) { r.unregisterCall(streamID) }
-
-// mcpErrorResult builds the canonical MCP error result envelope
-// (isError + content + _meta) used by every handler.
-func mcpErrorResult(e errcode.Error) map[string]any {
-	return map[string]any{
-		"isError": true,
-		"content": []any{map[string]any{"type": "text", "text": e.Message}},
-		"_meta":   metaToMap(e.ToMCPMeta()),
-	}
-}
-
-func metaToMap(m errcode.Meta) map[string]any {
-	return map[string]any{
-		"error_code":     m.ErrorCode,
-		"category":       m.Category,
-		"retryable":      m.Retryable,
-		"retry_after_ms": m.RetryAfterMs,
-		"message":        m.Message,
-	}
 }
 
 // newReqID returns a fresh 16-hex-char request ID for one tool call.

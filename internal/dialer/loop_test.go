@@ -3,6 +3,7 @@ package dialer
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 )
@@ -138,3 +139,76 @@ func TestLoopContextCancelDuringSleep(t *testing.T) {
 }
 
 func noSleep(d time.Duration) {}
+
+func TestLoopOnRetryCallback(t *testing.T) {
+	type retryEvent struct {
+		attempt int
+		err     error
+		backoff time.Duration
+	}
+	var events []retryEvent
+	dialErr := errors.New("gateway unreachable")
+	var calls int
+	err := Loop(context.Background(), func(ctx context.Context) error {
+		calls++
+		if calls <= 3 {
+			return dialErr
+		}
+		return nil
+	}, Options{
+		Base:   10 * time.Millisecond,
+		Cap:    100 * time.Millisecond,
+		Jitter: 0,
+		sleep:  noSleep,
+		OnRetry: func(attempt int, err error, backoff time.Duration) {
+			events = append(events, retryEvent{attempt: attempt, err: err, backoff: backoff})
+		},
+	})
+	if err != nil {
+		t.Fatalf("Loop: %v", err)
+	}
+	if len(events) != 3 {
+		t.Fatalf("got %d OnRetry events, want 3", len(events))
+	}
+	wantBackoffs := []time.Duration{10 * time.Millisecond, 20 * time.Millisecond, 40 * time.Millisecond}
+	for i, ev := range events {
+		if ev.attempt != i {
+			t.Errorf("events[%d].attempt = %d, want %d", i, ev.attempt, i)
+		}
+		if !errors.Is(ev.err, dialErr) {
+			t.Errorf("events[%d].err = %v, want %v", i, ev.err, dialErr)
+		}
+		if ev.backoff != wantBackoffs[i] {
+			t.Errorf("events[%d].backoff = %v, want %v", i, ev.backoff, wantBackoffs[i])
+		}
+	}
+}
+
+func TestLoopConcurrentJitterNoRace(t *testing.T) {
+	const workers = 32
+	const retries = 25
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func() {
+			defer wg.Done()
+			n := 0
+			err := Loop(context.Background(), func(ctx context.Context) error {
+				n++
+				if n < retries {
+					return errors.New("transient")
+				}
+				return nil
+			}, Options{
+				Base:   time.Millisecond,
+				Cap:    10 * time.Millisecond,
+				Jitter: 0.25,
+				sleep:  noSleep,
+			})
+			if err != nil {
+				t.Errorf("worker Loop err: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+}

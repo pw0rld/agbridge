@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -57,7 +58,6 @@ func TestResolveServiceUserExplicitNotFound(t *testing.T) {
 }
 
 func TestResolveServiceUserPrefersListOrder(t *testing.T) {
-	// Both ubuntu and debian exist; ubuntu comes first in the candidate list.
 	lk := fakeLookup{byNameMap: map[string]*serviceUser{
 		"debian": mkUser("debian", 1000),
 		"ubuntu": mkUser("ubuntu", 1000),
@@ -84,7 +84,7 @@ func TestResolveServiceUserPicksExistingFromList(t *testing.T) {
 
 func TestResolveServiceUserFallsBackToUID1000(t *testing.T) {
 	lk := fakeLookup{
-		byNameMap: map[string]*serviceUser{}, // no known names
+		byNameMap: map[string]*serviceUser{},
 		byUIDMap:  map[int]*serviceUser{1000: mkUser("custom", 1000)},
 	}
 	got, err := resolveServiceUser("", lk)
@@ -103,7 +103,7 @@ func TestResolveServiceUserErrorsWhenNothing(t *testing.T) {
 	}
 }
 
-func TestRenderSystemUnit(t *testing.T) {
+func TestRenderSystemUnitIncludesHardening(t *testing.T) {
 	out, err := renderSystemUnit("/usr/local/bin/agbridge", "/home/ubuntu/.config/agbridge", mkUser("ubuntu", 1000))
 	if err != nil {
 		t.Fatal(err)
@@ -113,6 +113,10 @@ func TestRenderSystemUnit(t *testing.T) {
 		"Group=ubuntu",
 		"WantedBy=multi-user.target",
 		`ExecStart="/usr/local/bin/agbridge" daemon --state-dir "/home/ubuntu/.config/agbridge"`,
+		"UMask=0077",
+		"NoNewPrivileges=true",
+		"LockPersonality=true",
+		"PrivateTmp=true",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("system unit missing %q\n%s", want, out)
@@ -120,7 +124,7 @@ func TestRenderSystemUnit(t *testing.T) {
 	}
 }
 
-func TestRenderUserUnitHasNoUserDirective(t *testing.T) {
+func TestRenderUserUnitHasNoUserDirectiveAndIncludesHardening(t *testing.T) {
 	out, err := renderUserUnit("/home/me/bin/agbridge", "/home/me/.config/agbridge")
 	if err != nil {
 		t.Fatal(err)
@@ -128,8 +132,15 @@ func TestRenderUserUnitHasNoUserDirective(t *testing.T) {
 	if strings.Contains(out, "User=") {
 		t.Errorf("user unit must not set User=\n%s", out)
 	}
-	if !strings.Contains(out, "WantedBy=default.target") {
-		t.Errorf("user unit should target default.target\n%s", out)
+	for _, want := range []string{
+		"WantedBy=default.target",
+		"UMask=0077",
+		"NoNewPrivileges=true",
+		"LockPersonality=true",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("user unit missing %q\n%s", want, out)
+		}
 	}
 }
 
@@ -160,7 +171,6 @@ func TestShellQuoteArg(t *testing.T) {
 
 func TestPlanDaemonServiceRootDefaultsStateToUserHome(t *testing.T) {
 	lk := fakeLookup{byNameMap: map[string]*serviceUser{"ubuntu": mkUser("ubuntu", 1000)}}
-	// root, --state-dir NOT given → state goes under the service user's home.
 	p, err := planDaemonService(0, "", "", false, lk)
 	if err != nil {
 		t.Fatal(err)
@@ -237,25 +247,44 @@ func TestEnsureNoSymlinkBelowHomeRejectsSymlinkComponent(t *testing.T) {
 	}
 }
 
-func TestEnsureNoSymlinkBelowHomeIgnoresSymlinkAtOrAboveHome(t *testing.T) {
-	realHome := t.TempDir()
-	parent := t.TempDir()
-	homeLink := filepath.Join(parent, "home-link")
-	if err := os.Symlink(realHome, homeLink); err != nil {
+// TestEnsureNoSymlinkRejectsSymlinkOutsideHomeAndInsideStateTree verifies S-6:
+// symlink components outside u.Home are rejected (not skipped!), and symlinks
+// inside stateDir are rejected by ensureNoSymlinkTree and chownStateTree.
+func TestEnsureNoSymlinkRejectsSymlinkOutsideHomeAndInsideStateTree(t *testing.T) {
+	home := t.TempDir()
+	outsideParent := t.TempDir()
+	target := t.TempDir()
+	outsideLink := filepath.Join(outsideParent, "escape-link")
+	if err := os.Symlink(target, outsideLink); err != nil {
 		t.Fatalf("setup symlink: %v", err)
 	}
-	stateDir := filepath.Join(homeLink, "x")
-	if err := os.MkdirAll(filepath.Join(realHome, "x"), 0o700); err != nil {
-		t.Fatalf("setup: %v", err)
+
+	outsideStateDir := filepath.Join(outsideLink, "agbridge")
+	if err := ensureNoSymlinkPath(outsideStateDir); err == nil {
+		t.Fatal("ensureNoSymlinkPath must reject symlink component outside home")
 	}
-	if err := ensureNoSymlinkBelowHome(stateDir, homeLink); err != nil {
-		t.Fatalf("home itself being a symlink should not be checked, got %v", err)
+	if err := ensureNoSymlinkBelowHome(outsideStateDir, home); err == nil {
+		t.Fatal("ensureNoSymlinkBelowHome must also reject symlink component outside home")
 	}
 
-	// stateDir not under home at all → nil.
-	other := t.TempDir()
-	if err := ensureNoSymlinkBelowHome(other, realHome); err != nil {
-		t.Fatalf("stateDir outside home should be nil, got %v", err)
+	// Clean directory outside home passes component check, then fails if a symlink is planted inside it.
+	cleanStateDir := filepath.Join(t.TempDir(), "state")
+	if err := mkdirAllNoSymlink(cleanStateDir, 0o700); err != nil {
+		t.Fatalf("mkdirAllNoSymlink: %v", err)
+	}
+	secretTarget := filepath.Join(t.TempDir(), "victim.txt")
+	_ = os.WriteFile(secretTarget, []byte("secret"), 0o600)
+	if err := os.Symlink(secretTarget, filepath.Join(cleanStateDir, "state.json")); err != nil {
+		t.Fatalf("plant symlink inside stateDir: %v", err)
+	}
+	if err := ensureNoSymlinkTree(cleanStateDir); err == nil {
+		t.Fatal("ensureNoSymlinkTree must reject symlink inside state tree")
+	}
+	if runtime.GOOS != "windows" {
+		u := &serviceUser{Name: "self", UID: os.Geteuid(), GID: os.Getegid(), Home: home}
+		if err := chownStateTree(cleanStateDir, u); err == nil {
+			t.Fatal("chownStateTree must refuse symlink inside state tree")
+		}
 	}
 }
 

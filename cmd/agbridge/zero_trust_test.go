@@ -3,163 +3,269 @@
 package main
 
 import (
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/pw0rld/agbridge/internal/daemon"
 )
 
-// These tests pin the daemon's zero-trust invariants. They cover the
-// "gateway can't extend daemon's ACL" property — the load-bearing
-// guarantee for any deployment where the gateway runs on
-// infrastructure the daemon operator doesn't trust.
-//
-// The invariants:
+// These tests pin the daemon's zero-trust invariants from the CLI package
+// entrypoint and verify that the extracted internal/daemon engine upholds I1,
+// I2, and I3 without vacuous checks.
 //
 //   I1. Daemon's ACL state (exec_enabled, allowed_bridge_pubkeys,
-//       forbidden_ports) loads at boot from local state.json. No
-//       frame type can mutate it. Tested by:
-//       TestDaemonDispatchHasNoConfigMutationCase.
-//
-//   I2. The daemon refuses Noise handshakes from any bridge whose
-//       pubkey is not in allowed_bridge_pubkeys (when e2e_mode=
-//       required and the allowlist is non-empty). Tested by:
-//       TestPeerAllowedRejectsUnknownPubkey.
-//
-//   I3. Defense in depth: even if startup validation slipped and we
-//       reached runtime with e2e_mode=required + empty allowlist, the
-//       peer check still rejects every connection. Tested by:
-//       TestPeerAllowedRejectsAllWhenRequiredAndEmpty.
+//       forbidden_ports) loads at boot from local state.json. Neither
+//       (*daemon.State).dispatch nor any of its transitive callees across
+//       internal/daemon may mutate e2e or cfg.
+//   I2. The daemon refuses Noise handshakes from any bridge whose pubkey is
+//       not in allowed_bridge_pubkeys.
+//   I3. Defense in depth: e2e_mode=required + empty allowlist refuses every
+//       peer at runtime.
 
 func TestPeerAllowedNilE2E(t *testing.T) {
-	s := &daemonState{e2e: nil}
-	if s.peerAllowed([]byte("anything")) {
+	s := daemon.NewState(nil, nil, nil, nil)
+	if s.PeerAllowed([]byte("anything")) {
 		t.Errorf("nil e2e must reject all peers (invariant I2)")
 	}
 }
 
 func TestPeerAllowedEmptyAllowlistOptional(t *testing.T) {
-	// Optional mode + empty allowlist is a valid operator choice
-	// ("encrypt my traffic but I haven't pinned any specific bridge").
-	// In that case the daemon trusts gateway-side authentication.
-	s := &daemonState{e2e: &daemonE2EDeps{mode: "optional", allowedPubs: nil}}
-	if !s.peerAllowed([]byte("any-pub-32-bytes")) {
+	s := daemon.NewState(nil, nil, nil, &daemon.E2EDeps{Mode: "optional", AllowedPubs: nil})
+	if !s.PeerAllowed([]byte("any-pub-32-bytes")) {
 		t.Errorf("optional mode with empty allowlist must accept")
 	}
 }
 
 func TestPeerAllowedRejectsAllWhenRequiredAndEmpty(t *testing.T) {
-	// Defense in depth (invariant I3): startup validation rejects
-	// this config at boot, but if some future code path lets a daemon
-	// reach runtime with required+empty, peerAllowed must still
-	// refuse every connection.
-	s := &daemonState{e2e: &daemonE2EDeps{mode: "required", allowedPubs: nil}}
-	if s.peerAllowed([]byte("any-pub-32-bytes")) {
+	s := daemon.NewState(nil, nil, nil, &daemon.E2EDeps{Mode: "required", AllowedPubs: nil})
+	if s.PeerAllowed([]byte("any-pub-32-bytes")) {
 		t.Errorf("required mode + empty allowlist must reject at runtime")
 	}
 }
 
 func TestPeerAllowedRejectsUnknownPubkey(t *testing.T) {
-	// Invariant I2: a bridge pubkey not in the allowlist is rejected
-	// regardless of mode.
 	known := []byte("known-pub-32-bytes-known-pub-32xxx")
 	unknown := []byte("unknown-32-bytes-unknown-32xxxxxxx")
-	s := &daemonState{e2e: &daemonE2EDeps{
-		mode:        "required",
-		allowedPubs: [][]byte{known},
-	}}
-	if !s.peerAllowed(known) {
+	s := daemon.NewState(nil, nil, nil, &daemon.E2EDeps{
+		Mode:        "required",
+		AllowedPubs: [][]byte{known},
+	})
+	if !s.PeerAllowed(known) {
 		t.Errorf("known pubkey must be accepted")
 	}
-	if s.peerAllowed(unknown) {
+	if s.PeerAllowed(unknown) {
 		t.Errorf("unknown pubkey must be rejected (invariant I2)")
 	}
 }
 
 func TestPeerAllowedRejectsNearMatchPubkey(t *testing.T) {
-	// Guards against prefix/length-only comparisons that future
-	// refactors might accidentally introduce. The check must be
-	// byte-exact.
 	known := []byte("known-pub-32-bytes-known-pub-32xxx")
 	tampered := append([]byte(nil), known...)
-	tampered[len(tampered)-1] ^= 0x01 // flip one bit
-	s := &daemonState{e2e: &daemonE2EDeps{
-		mode:        "required",
-		allowedPubs: [][]byte{known},
-	}}
-	if s.peerAllowed(tampered) {
+	tampered[len(tampered)-1] ^= 0x01
+	s := daemon.NewState(nil, nil, nil, &daemon.E2EDeps{
+		Mode:        "required",
+		AllowedPubs: [][]byte{known},
+	})
+	if s.PeerAllowed(tampered) {
 		t.Errorf("one-bit-different pubkey must be rejected")
 	}
 }
 
-// TestDaemonDispatchHasNoConfigMutationCase is a tripwire for
-// invariant I1. It statically scans the dispatch() function in
-// daemon.go and fails if any switch case body contains an assignment
-// to s.e2e.* or s.cfg.* (the cached ACL state). Will fail loudly if a
-// future PR adds a case like FrameTypeConfigUpdate /
-// FrameTypeAllowlistPush / FrameTypePolicy that mutates ACL from a
-// gateway-controlled frame.
-//
-// We do static analysis (not runtime) because dispatch() spawns
-// goroutines for most handlers; those goroutines outlive the test
-// function and a runtime test cannot reliably observe their effects
-// without elaborate mocking. The static check is both stronger
-// (catches mutation in any case, not just the ones we exercise) and
-// simpler (no mocks).
+// TestDaemonDispatchHasNoConfigMutationCase statically inspects the real
+// extracted internal/daemon package AST (all production .go files) and walks
+// (*State).dispatch plus every transitively reachable callee and State method
+// to verify that neither e2e nor cfg policy fields can be mutated at runtime.
 func TestDaemonDispatchHasNoConfigMutationCase(t *testing.T) {
-	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, "daemon.go", nil, 0)
+	// 1. Ensure cmd/agbridge/daemon.go remains a thin CLI entrypoint and does
+	//    not define a local dispatch engine bypassing internal/daemon.
+	cliFset := token.NewFileSet()
+	cliFile, err := parser.ParseFile(cliFset, "daemon.go", nil, 0)
 	if err != nil {
-		t.Fatalf("parse daemon.go: %v", err)
+		t.Fatalf("parse cmd/agbridge/daemon.go: %v", err)
+	}
+	for _, decl := range cliFile.Decls {
+		if fn, ok := decl.(*ast.FuncDecl); ok && fn.Name.Name == "dispatch" {
+			t.Fatalf("cmd/agbridge/daemon.go must delegate dispatch to internal/daemon, found local dispatch()")
+		}
 	}
 
-	var dispatch *ast.FuncDecl
-	for _, decl := range f.Decls {
-		fn, ok := decl.(*ast.FuncDecl)
-		if !ok {
+	// 2. Parse all production .go files in ../../internal/daemon and verify
+	//    (*State).dispatch and all transitive callees never mutate e2e or cfg.
+	daemonDir := filepath.Join("..", "..", "internal", "daemon")
+	entries, err := os.ReadDir(daemonDir)
+	if err != nil {
+		t.Fatalf("read %s: %v", daemonDir, err)
+	}
+	fset := token.NewFileSet()
+	var files []*ast.File
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
 			continue
 		}
-		if fn.Name.Name == "dispatch" && fn.Recv != nil {
-			dispatch = fn
-			break
+		parsed, err := parser.ParseFile(fset, filepath.Join(daemonDir, name), nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", name, err)
 		}
+		files = append(files, parsed)
 	}
-	if dispatch == nil {
-		t.Fatal("could not find dispatch method in daemon.go")
+	if len(files) == 0 {
+		t.Fatalf("no production .go files found in %s", daemonDir)
 	}
 
-	// Walk dispatch body. Any assignment whose LHS is a selector
-	// chain rooted at s.e2e or s.cfg is forbidden (would let a
-	// gateway-driven frame rewrite the cached ACL).
-	var violations []string
-	ast.Inspect(dispatch.Body, func(n ast.Node) bool {
-		as, ok := n.(*ast.AssignStmt)
-		if !ok {
-			return true
-		}
-		for _, lhs := range as.Lhs {
-			path := selectorChain(lhs)
-			if path == "" {
+	type funcInfo struct {
+		key      string
+		recvName string
+		decl     *ast.FuncDecl
+	}
+	funcs := make(map[string]*funcInfo)
+	var allStateMethods []*funcInfo
+
+	for _, f := range files {
+		for _, decl := range f.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Body == nil {
 				continue
 			}
-			if strings.HasPrefix(path, "s.e2e.") || strings.HasPrefix(path, "s.cfg.") {
-				violations = append(violations, path)
+			if fn.Recv == nil || len(fn.Recv.List) == 0 {
+				funcs[fn.Name.Name] = &funcInfo{key: fn.Name.Name, decl: fn}
+				continue
+			}
+			rf := fn.Recv.List[0]
+			rt := recvTypeName(rf.Type)
+			var rn string
+			if len(rf.Names) > 0 {
+				rn = rf.Names[0].Name
+			}
+			key := rt + "." + fn.Name.Name
+			fi := &funcInfo{key: key, recvName: rn, decl: fn}
+			funcs[key] = fi
+			if rt == "State" {
+				allStateMethods = append(allStateMethods, fi)
 			}
 		}
-		return true
-	})
+	}
+
+	dispatchFn, ok := funcs["State.dispatch"]
+	if !ok {
+		t.Fatalf("could not find (*State).dispatch in %s", daemonDir)
+	}
+
+	visited := map[string]bool{dispatchFn.key: true}
+	queue := []*funcInfo{dispatchFn}
+	var violations []string
+
+	inspectFn := func(fi *funcInfo) {
+		ast.Inspect(fi.decl.Body, func(n ast.Node) bool {
+			switch stmt := n.(type) {
+			case *ast.AssignStmt:
+				for _, lhs := range stmt.Lhs {
+					if v := policyTarget(fi.recvName, lhs); v != "" {
+						violations = append(violations, fmt.Sprintf("%s: %s", fi.key, v))
+					}
+				}
+			case *ast.IncDecStmt:
+				if v := policyTarget(fi.recvName, stmt.X); v != "" {
+					violations = append(violations, fmt.Sprintf("%s: %s", fi.key, v))
+				}
+			case *ast.UnaryExpr:
+				if stmt.Op == token.AND {
+					if v := policyTarget(fi.recvName, stmt.X); v != "" {
+						violations = append(violations, fmt.Sprintf("%s: &%s", fi.key, v))
+					}
+				}
+			case *ast.CallExpr:
+				for _, ck := range calleeKeys(fi.recvName, stmt.Fun) {
+					if target, exists := funcs[ck]; exists && !visited[target.key] {
+						visited[target.key] = true
+						queue = append(queue, target)
+					}
+				}
+			}
+			return true
+		})
+	}
+
+	for len(queue) > 0 {
+		curr := queue[0]
+		queue = queue[1:]
+		inspectFn(curr)
+	}
+	if len(visited) < 12 {
+		t.Fatalf("expected non-vacuous call graph from State.dispatch (>=12 methods), got %d: %v", len(visited), visited)
+	}
+	for _, m := range allStateMethods {
+		if !visited[m.key] {
+			inspectFn(m)
+		}
+	}
 
 	if len(violations) > 0 {
-		t.Errorf("dispatch() contains forbidden ACL-state mutations: %v\n"+
+		t.Errorf("dispatch() or its callees contain forbidden ACL-state mutations: %v\n"+
 			"This breaks invariant I1 (daemon owns its ACL). See THREAT-MODEL.md.",
 			violations)
 	}
 }
 
-// selectorChain returns "s.e2e.allowedPubs" for an AST node like
-// SelectorExpr{X:SelectorExpr{X:Ident("s"),Sel:"e2e"},Sel:"allowedPubs"},
-// or "" if the node is not a pure selector chain rooted at an Ident.
+func recvTypeName(expr ast.Expr) string {
+	switch v := expr.(type) {
+	case *ast.Ident:
+		return v.Name
+	case *ast.StarExpr:
+		return recvTypeName(v.X)
+	default:
+		return ""
+	}
+}
+
+func calleeKeys(recvName string, fun ast.Expr) []string {
+	switch f := fun.(type) {
+	case *ast.Ident:
+		return []string{f.Name}
+	case *ast.SelectorExpr:
+		if id, ok := f.X.(*ast.Ident); ok {
+			if recvName != "" && id.Name == recvName {
+				return []string{"State." + f.Sel.Name}
+			}
+			return []string{id.Name + "." + f.Sel.Name}
+		}
+	}
+	return nil
+}
+
+func policyTarget(recvName string, expr ast.Expr) string {
+	for {
+		switch e := expr.(type) {
+		case *ast.IndexExpr:
+			expr = e.X
+		case *ast.StarExpr:
+			expr = e.X
+		case *ast.ParenExpr:
+			expr = e.X
+		default:
+			goto done
+		}
+	}
+done:
+	path := selectorChain(expr)
+	if path == "" || recvName == "" {
+		return ""
+	}
+	for _, field := range []string{"e2e", "cfg"} {
+		prefix := recvName + "." + field
+		if path == prefix || strings.HasPrefix(path, prefix+".") {
+			return path
+		}
+	}
+	return ""
+}
+
 func selectorChain(n ast.Node) string {
 	switch v := n.(type) {
 	case *ast.Ident:

@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/pw0rld/agbridge/internal/fileproto"
@@ -59,9 +60,11 @@ func TestWriteFileHappy(t *testing.T) {
 	if complete.Sha256 != hex.EncodeToString(sum[:]) {
 		t.Errorf("sha256 mismatch")
 	}
-	info, _ := os.Stat(path)
-	if info.Mode().Perm() != 0o600 {
-		t.Errorf("mode: %v", info.Mode())
+	if runtime.GOOS != "windows" {
+		info, _ := os.Stat(path)
+		if info.Mode().Perm() != 0o600 {
+			t.Errorf("mode: %v", info.Mode())
+		}
 	}
 }
 
@@ -147,5 +150,94 @@ func TestWriteFileAtomicOnSourceError(t *testing.T) {
 	got, _ := os.ReadFile(path)
 	if string(got) != "old" {
 		t.Errorf("target was overwritten: %q", got)
+	}
+}
+
+func TestWriteAndUploadDestinationMode(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires POSIX file permissions")
+	}
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name string
+		put  func(string, uint32) (fileproto.FileComplete, error)
+		mode os.FileMode
+	}{
+		{"write", func(path string, mode uint32) (fileproto.FileComplete, error) {
+			return WriteFile(ctx, fileproto.FileWriteRequest{Path: path, Mode: mode}, 1024, chunksFrom([]byte("new"), 3))
+		}, 0o600},
+		{"put", func(path string, mode uint32) (fileproto.FileComplete, error) {
+			req := fileproto.UploadRequest{DestPath: path, Mode: mode, CreateMode: 0o644, Source: "chunks"}
+			return UploadChunks(ctx, req, chunksFrom([]byte("new"), 3))
+		}, 0o644},
+		{"legacy upload", func(path string, mode uint32) (fileproto.FileComplete, error) {
+			req := fileproto.UploadRequest{DestPath: path, Mode: mode, Source: "chunks"}
+			return UploadChunks(ctx, req, chunksFrom([]byte("new"), 3))
+		}, 0o600},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "target")
+			readMode := func() os.FileMode {
+				t.Helper()
+				info, err := os.Stat(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return info.Mode().Perm()
+			}
+			write := func(mode uint32) {
+				t.Helper()
+				result, err := tc.put(path, mode)
+				if err != nil || result.Err != "" {
+					t.Fatalf("write: %+v, %v", result, err)
+				}
+			}
+
+			write(0)
+			if got := readMode(); got != tc.mode {
+				t.Errorf("new file mode = %o, want %o", got, tc.mode)
+			}
+			for _, mode := range []os.FileMode{0o600, 0o755} {
+				if err := os.Chmod(path, mode); err != nil {
+					t.Fatal(err)
+				}
+				write(0)
+				if got := readMode(); got != mode {
+					t.Errorf("replacement mode = %o, want %o", got, mode)
+				}
+			}
+			write(0o640)
+			if got := readMode(); got != 0o640 {
+				t.Errorf("explicit replacement mode = %o, want 640", got)
+			}
+		})
+	}
+}
+
+func TestWriteFileParentDirNotFound(t *testing.T) {
+	dir := t.TempDir()
+	dest := filepath.Join(dir, "missing-parent", "out.txt")
+	complete, err := WriteFile(context.Background(),
+		fileproto.FileWriteRequest{Path: dest}, 1<<20,
+		chunksFrom([]byte("hello"), 5))
+	if err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	if complete.Err != "not_found" {
+		t.Errorf("expected not_found when parent dir is missing, got %q (%s)", complete.Err, complete.ErrDetail)
+	}
+}
+
+func TestWriteFileRejectsDirectory(t *testing.T) {
+	dir := t.TempDir()
+	complete, err := WriteFile(context.Background(),
+		fileproto.FileWriteRequest{Path: dir}, 1<<20,
+		chunksFrom([]byte("hello"), 5))
+	if err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	if complete.Err != "is_a_directory" {
+		t.Errorf("expected is_a_directory, got %q (%s)", complete.Err, complete.ErrDetail)
 	}
 }

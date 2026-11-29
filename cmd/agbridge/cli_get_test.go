@@ -6,19 +6,19 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/pw0rld/agbridge/internal/cliclient"
 	"github.com/pw0rld/agbridge/internal/config"
+	"github.com/pw0rld/agbridge/internal/errcode"
 )
 
-// TestGetLiveAgainstFixture exercises the full DownloadHandler
-// round-trip in dest_path streaming mode: daemon reads /tmp/src, sends
-// chunks; the cliclient writes them straight to /tmp/dst. Verifies
-// bytes and the printed sha256.
 func TestGetLiveAgainstFixture(t *testing.T) {
 	srcDir := t.TempDir()
 	dstDir := t.TempDir()
@@ -33,8 +33,9 @@ func TestGetLiveAgainstFixture(t *testing.T) {
 		DefaultWorkingDir: srcDir,
 	})
 	opts := env.newCLIOpts()
+	prev := g
 	g.timeout = 5 * time.Second
-	defer func() { g.timeout = 0 }()
+	defer func() { g = prev }()
 
 	var out bytes.Buffer
 	cmd := newGetCmd()
@@ -55,5 +56,68 @@ func TestGetLiveAgainstFixture(t *testing.T) {
 	wantSHA := hex.EncodeToString(want[:])
 	if !strings.Contains(out.String(), wantSHA) {
 		t.Errorf("output missing sha256 %q:\n%s", wantSHA, out.String())
+	}
+}
+
+// TestGetLocalDirPrecheckBeforeNetwork verifies U-7: when <local> is an
+// existing directory, `get` returns typed error `is_a_directory` immediately
+// without even dialing the gateway.
+func TestGetLocalDirPrecheckBeforeNetwork(t *testing.T) {
+	prev := g
+	g.timeout = 2 * time.Second
+	defer func() { g = prev }()
+
+	localDir := t.TempDir()
+	cmd := newGetCmd()
+	cmd.SetContext(t.Context())
+	// Unreachable gateway URL proves we never dial the network.
+	err := runGet(cmd, "/remote/file.bin", localDir, cliclient.Options{
+		GatewayURL: "wss://127.0.0.1:1/",
+		Target:     "lab01",
+	})
+	var remote errcode.Error
+	if !errors.As(err, &remote) || remote.Code != "is_a_directory" {
+		t.Fatalf("got err=%v, want typed is_a_directory", err)
+	}
+}
+
+// TestGetProgressWritesToStderrWithoutPollutingJSON verifies A-3.
+func TestGetProgressWritesToStderrWithoutPollutingJSON(t *testing.T) {
+	srcDir := t.TempDir()
+	dstDir := t.TempDir()
+	srcPath := filepath.Join(srcDir, "payload.bin")
+	dstPath := filepath.Join(dstDir, "payload.bin")
+	body := bytes.Repeat([]byte("abc123"), 4096)
+	if err := os.WriteFile(srcPath, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	env := setupPhase4(t, &config.DaemonConfig{DefaultWorkingDir: srcDir})
+	opts := env.newCLIOpts()
+	prev := g
+	g.timeout = 5 * time.Second
+	g.json = true
+	defer func() { g = prev }()
+
+	var stdout, stderr bytes.Buffer
+	cmd := newGetCmd()
+	cmd.SetOut(&stdout)
+	cmd.SetErr(&stderr)
+	cmd.SetContext(env.ctx)
+	if err := cmd.Flags().Set("progress", "true"); err != nil {
+		t.Fatal(err)
+	}
+	if err := runGet(cmd, srcPath, dstPath, opts); err != nil {
+		t.Fatalf("get --progress --json: %v", err)
+	}
+	if !strings.Contains(stderr.String(), "download:") {
+		t.Fatalf("expected progress line on stderr, got: %q", stderr.String())
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(stdout.Bytes(), &parsed); err != nil {
+		t.Fatalf("stdout JSON polluted by progress: %v (%q)", err, stdout.String())
+	}
+	if parsed["_schema"] != float64(1) {
+		t.Fatalf("missing _schema=1: %+v", parsed)
 	}
 }

@@ -12,6 +12,8 @@ import (
 	"github.com/pw0rld/agbridge/internal/state"
 )
 
+const defaultCLITimeout = time.Minute
+
 // globalFlags holds the values bound by persistent flags. Read by
 // every CLI subcommand that needs target/json/state-dir/timeout.
 type globalFlags struct {
@@ -30,7 +32,7 @@ func registerGlobalFlags(root *cobra.Command) {
 		"emit stable JSON on stdout instead of human format")
 	root.PersistentFlags().StringVar(&g.stateDir, "state-dir", "",
 		"directory containing state.json (default ~/.config/agbridge/)")
-	root.PersistentFlags().DurationVar(&g.timeout, "timeout", 60*time.Second,
+	root.PersistentFlags().DurationVar(&g.timeout, "timeout", defaultCLITimeout,
 		"per-call timeout")
 }
 
@@ -54,7 +56,7 @@ func loadOpts() (cliclient.Options, error) {
 	path := stateJSONPath(g.stateDir)
 	st, err := state.LoadBridge(path)
 	if err != nil {
-		return cliclient.Options{}, fmt.Errorf("load %s: %w", path, err)
+		return cliclient.Options{}, cliError("state_unreadable", fmt.Sprintf("load %s: %v", path, err), false)
 	}
 	target := st.DefaultTarget
 	if g.target != "" {
@@ -62,7 +64,7 @@ func loadOpts() (cliclient.Options, error) {
 	}
 	rec, ok := st.KnownDaemons[target]
 	if !ok {
-		return cliclient.Options{}, fmt.Errorf("unknown_target: %s", target)
+		return cliclient.Options{}, cliError("unknown_target", target, false)
 	}
 	return cliclient.Options{
 		GatewayURL:          st.Gateway.URL,

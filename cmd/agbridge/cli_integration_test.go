@@ -4,7 +4,7 @@ package main
 
 import (
 	"context"
-	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -12,11 +12,8 @@ import (
 	"github.com/pw0rld/agbridge/internal/config"
 )
 
-// TestCLIInvokeExecAgainstFixture is the bellwether for Phase 2: it
-// proves cliclient.Invoke -> dial -> Hello -> Router.ExecHandler works
-// end-to-end against the in-process gateway+daemon fixture, without
-// MCP in the loop. Every Phase 2 CLI subcommand test reuses this
-// pattern via (*phase4Env).newCLIOpts().
+// TestCLIInvokeExecAgainstFixture proves cliclient.Invoke -> dial -> Hello ->
+// Client.Exec works end-to-end against the in-process gateway+daemon fixture.
 func TestCLIInvokeExecAgainstFixture(t *testing.T) {
 	tmpDir := t.TempDir()
 	env := setupPhase4(t, &config.DaemonConfig{
@@ -27,19 +24,18 @@ func TestCLIInvokeExecAgainstFixture(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(env.ctx, 5*time.Second)
 	defer cancel()
-	res, err := cliclient.Invoke(ctx, opts, func(ctx context.Context, c *cliclient.Client) (any, error) {
-		raw, _ := json.Marshal(map[string]any{
-			"cmd":        "/bin/echo",
-			"args":       []string{"ok"},
-			"cwd":        tmpDir,
-			"timeout_ms": 5000,
+	res, err := cliclient.Invoke(ctx, opts, func(ctx context.Context, c *cliclient.Client) (cliclient.ExecResult, error) {
+		return c.Exec(ctx, cliclient.ExecRequest{
+			Cmd:       "/bin/echo",
+			Args:      []string{"ok"},
+			Cwd:       tmpDir,
+			TimeoutMs: 5000,
 		})
-		return c.Router().ExecHandler(ctx, raw)
 	})
 	if err != nil {
 		t.Fatalf("invoke: %v", err)
 	}
-	if res == nil {
-		t.Fatal("nil result")
+	if !strings.Contains(string(res.Stdout), "ok") {
+		t.Fatalf("unexpected stdout: %q", string(res.Stdout))
 	}
 }

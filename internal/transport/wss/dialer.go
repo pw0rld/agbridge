@@ -11,11 +11,13 @@ import (
 // Dial opens a TLS+WSS connection to endpoint and returns a *Conn.
 // Credentials are reserved for Phase 2 auth and ignored here.
 func Dial(ctx context.Context, endpoint string, _ transport.Credentials, tlsCfg *tls.Config) (*Conn, error) {
-	if tlsCfg.MinVersion == 0 {
+	if tlsCfg == nil {
+		tlsCfg = &tls.Config{MinVersion: tls.VersionTLS13}
+	} else if tlsCfg.MinVersion == 0 {
 		tlsCfg = tlsCfg.Clone()
 		tlsCfg.MinVersion = tls.VersionTLS13
 	}
-	dialer := websocket.Dialer{TLSClientConfig: tlsCfg}
+	dialer := websocket.Dialer{TLSClientConfig: tlsCfg, HandshakeTimeout: handshakeTimeout}
 	ws, _, err := dialer.DialContext(ctx, endpoint, nil)
 	if err != nil {
 		return nil, err

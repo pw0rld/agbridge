@@ -57,3 +57,9 @@ func TestListenerAcceptsAndReceives(t *testing.T) {
 		t.Errorf("got %+v", got)
 	}
 }
+
+func TestListenRejectsNilTLSConfig(t *testing.T) {
+	if _, err := Listen(context.Background(), "127.0.0.1:0", nil); err == nil {
+		t.Fatal("expected error when tlsCfg is nil")
+	}
+}

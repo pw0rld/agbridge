@@ -2,18 +2,18 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
+	"os"
 
 	"github.com/spf13/cobra"
 
 	"github.com/pw0rld/agbridge/internal/cliclient"
 )
 
-// newGetCmd downloads a file from the daemon via DownloadHandler.
-// Uses dest_path streaming: the cliclient writes chunks straight to
-// the bridge-local file as they arrive, so multi-GiB downloads don't
-// buffer everything in memory.
+// newGetCmd downloads a file from the daemon via Client.Download.
+// Uses dest_path streaming: cliclient writes chunks straight to a
+// temporary file alongside the destination and atomically renames it
+// after size + SHA-256 verification.
 func newGetCmd() *cobra.Command {
 	var progress bool
 	cmd := &cobra.Command{
@@ -23,69 +23,54 @@ func newGetCmd() *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			opts, err := loadOpts()
 			if err != nil {
-				printErrorJSON(cmd.ErrOrStderr(), "state_unreadable", err.Error(), false)
 				return err
 			}
 			return runGet(cmd, args[0], args[1], opts)
 		},
 	}
-	// TODO(v0.0.3): wire --progress to a byte counter on stderr.
-	cmd.Flags().BoolVar(&progress, "progress", false, "(placeholder) show byte counter on stderr")
+	cmd.Flags().BoolVar(&progress, "progress", false, "show byte counter on stderr")
 	return cmd
 }
 
 // runGet is the testable inner body.
 func runGet(cmd *cobra.Command, remotePath, localPath string, opts cliclient.Options) error {
+	if info, err := os.Stat(localPath); err == nil && info.IsDir() {
+		return cliError("is_a_directory", fmt.Sprintf("local destination %q is a directory", localPath), false)
+	}
+
 	ctx, cancel := context.WithTimeout(cmd.Context(), g.timeout)
 	defer cancel()
 
+	progress, _ := cmd.Flags().GetBool("progress")
+	if progress {
+		ctx = cliclient.WithEmitter(ctx, newProgressEmitter(cmd.ErrOrStderr(), "download"))
+	}
+
 	resolved, err := resolveArg(ctx, opts, remotePath)
 	if err != nil {
-		printErrorJSON(cmd.ErrOrStderr(), "working_dir_unavailable", err.Error(), true)
 		return err
 	}
 	remotePath = resolved
 
-	res, err := cliclient.Invoke(ctx, opts, func(ctx context.Context, c *cliclient.Client) (any, error) {
-		argsJSON, _ := json.Marshal(map[string]any{
-			"src_path":  remotePath,
-			"dest_path": localPath,
+	res, err := cliclient.Invoke(ctx, opts, func(ctx context.Context, c *cliclient.Client) (cliclient.TransferResult, error) {
+		return c.Download(ctx, cliclient.DownloadRequest{
+			SrcPath:  remotePath,
+			DestPath: localPath,
 		})
-		return c.Router().DownloadHandler(ctx, argsJSON)
 	})
 	if err != nil {
-		printErrorJSON(cmd.ErrOrStderr(), "network_lost", err.Error(), true)
-		return err
+		return callError(err, true)
 	}
-	rmap, ok := res.(map[string]any)
-	if !ok {
-		printErrorJSON(cmd.ErrOrStderr(), "protocol_error", "unexpected handler shape", false)
-		return fmt.Errorf("unexpected handler shape: %T", res)
-	}
-	if isErr, _ := rmap["isError"].(bool); isErr {
-		code, message := toolErrorFields(rmap)
-		printErrorJSON(cmd.ErrOrStderr(), code, message, false)
-		return fmt.Errorf("%s: %s", code, message)
-	}
-
-	meta, _ := rmap["_meta"].(map[string]any)
-	var size int64
-	if s, ok := meta["size"].(int64); ok {
-		size = s
-	} else if s, ok := meta["size"].(float64); ok {
-		size = int64(s)
-	}
-	sha, _ := meta["sha256"].(string)
 
 	if g.json {
 		printJSON(cmd.OutOrStdout(), map[string]any{
 			"remote": remotePath,
 			"local":  localPath,
-			"size":   size,
-			"sha256": sha,
+			"size":   res.Size,
+			"sha256": res.Sha256,
 		})
 		return nil
 	}
-	fmt.Fprintf(cmd.OutOrStdout(), "downloaded %d bytes to %s (sha256=%s)\n", size, localPath, sha)
+	fmt.Fprintf(cmd.OutOrStdout(), "downloaded %d bytes to %s (sha256=%s)\n", res.Size, localPath, res.Sha256)
 	return nil
 }

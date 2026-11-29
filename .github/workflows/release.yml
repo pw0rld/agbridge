@@ -27,11 +27,11 @@ jobs:
           - { goos: windows, goarch: amd64 }
           - { goos: windows, goarch: arm64 }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.inputs.tag || github.ref }}
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: 'go.mod'
           cache: true
@@ -46,7 +46,7 @@ jobs:
           CGO_ENABLED: "0"
           # Stamp the exact release tag into the binary so `agbridge
           # --version` can never drift from the tag it was cut from
-          # (which is what the agbridge-cloud version guard compares).
+          # (which is what downstream version guards compare).
           TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
           out="agbridge-${GOOS}-${GOARCH}"
@@ -70,7 +70,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.inputs.tag || github.ref }}
 

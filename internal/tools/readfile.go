@@ -49,14 +49,28 @@ func ReadFile(ctx context.Context, req fileproto.FileReadRequest, maxBytes int64
 			ErrDetail: "limit must be >= 0 (0 means read to EOF)",
 		}, nil
 	}
+	info, err := os.Stat(req.Path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return fileproto.FileComplete{Err: "not_found"}, nil
+		}
+		return fileproto.FileComplete{Err: "open_failed", ErrDetail: err.Error()}, nil
+	}
+	if info.IsDir() {
+		return fileproto.FileComplete{Err: "is_a_directory", ErrDetail: "path is a directory"}, nil
+	}
+
 	f, err := os.Open(req.Path)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return fileproto.FileComplete{Err: "not_found"}, nil
 		}
-		return fileproto.FileComplete{Err: "open_failed"}, nil
+		return fileproto.FileComplete{Err: "open_failed", ErrDetail: err.Error()}, nil
 	}
 	defer f.Close()
+	if fi, err := f.Stat(); err == nil && fi.IsDir() {
+		return fileproto.FileComplete{Err: "is_a_directory", ErrDetail: "path is a directory"}, nil
+	}
 
 	if req.Offset > 0 {
 		if _, err := f.Seek(req.Offset, io.SeekStart); err != nil {

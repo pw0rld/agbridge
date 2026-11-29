@@ -13,12 +13,6 @@ import (
 	"github.com/pw0rld/agbridge/internal/config"
 )
 
-// TestGrepLiveAgainstFixture writes two matching files and one
-// non-matching file in the daemon's sandbox, then asserts the literal
-// `agbridge grep` output contains hits for the matching paths but not
-// the non-matching one. Exercises the full SearchHandler round-trip
-// through the in-process fake daemon (handleSearch dispatches via
-// daemonState.dispatch, same as the real binary).
 func TestGrepLiveAgainstFixture(t *testing.T) {
 	tmpDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(tmpDir, "a.txt"), []byte("hello world\nneedle here\n"), 0o644); err != nil {
@@ -35,8 +29,9 @@ func TestGrepLiveAgainstFixture(t *testing.T) {
 		DefaultWorkingDir: tmpDir,
 	})
 	opts := env.newCLIOpts()
+	prev := g
 	g.timeout = 5 * time.Second
-	defer func() { g.timeout = 0 }()
+	defer func() { g = prev }()
 
 	var out bytes.Buffer
 	cmd := newGrepCmd()
@@ -56,8 +51,6 @@ func TestGrepLiveAgainstFixture(t *testing.T) {
 	}
 }
 
-// TestGrepIgnoreCase verifies the --ignore-case flag flows through to
-// the daemon. The pattern is upper-case; the file content is lower-case.
 func TestGrepIgnoreCase(t *testing.T) {
 	tmpDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(tmpDir, "x.txt"), []byte("needle\n"), 0o644); err != nil {
@@ -68,11 +61,10 @@ func TestGrepIgnoreCase(t *testing.T) {
 		DefaultWorkingDir: tmpDir,
 	})
 	opts := env.newCLIOpts()
+	prev := g
 	g.timeout = 5 * time.Second
-	defer func() { g.timeout = 0 }()
+	defer func() { g = prev }()
 
-	// Sanity: without --ignore-case, "NEEDLE" should not match
-	// lower-case "needle" (regex mode, default).
 	var out1 bytes.Buffer
 	cmd1 := newGrepCmd()
 	cmd1.SetOut(&out1)
@@ -84,7 +76,6 @@ func TestGrepIgnoreCase(t *testing.T) {
 		t.Errorf("case-sensitive match should not hit:\n%s", out1.String())
 	}
 
-	// With --ignore-case, the same pattern hits.
 	var out2 bytes.Buffer
 	cmd2 := newGrepCmd()
 	cmd2.SetOut(&out2)
@@ -94,5 +85,50 @@ func TestGrepIgnoreCase(t *testing.T) {
 	}
 	if !strings.Contains(out2.String(), "x.txt") {
 		t.Errorf("ignore-case match should hit:\n%s", out2.String())
+	}
+}
+
+// TestGrepLiteralFlagMatchesRegexMetacharacters verifies F-2: --literal (-F)
+// passes Regex=false to Search so unclosed brackets/parens match literally
+// instead of failing RE2 compilation, and dots do not act as wildcards.
+func TestGrepLiteralFlagMatchesRegexMetacharacters(t *testing.T) {
+	tmpDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tmpDir, "lit.txt"), []byte("arr[0] = fn(a.b)\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmpDir, "wild.txt"), []byte("arr[0] = fn(axb)\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	env := setupPhase4(t, &config.DaemonConfig{DefaultWorkingDir: tmpDir})
+	opts := env.newCLIOpts()
+	prev := g
+	g.timeout = 5 * time.Second
+	defer func() { g = prev }()
+
+	// Without --literal, invalid regex "fn(a.b" fails with bad_pattern.
+	cmdRegex := newGrepCmd()
+	cmdRegex.SetOut(&bytes.Buffer{})
+	cmdRegex.SetContext(env.ctx)
+	if err := runGrep(cmdRegex, "arr[0] = fn(a.b", tmpDir, "", false, 0, opts); err == nil {
+		t.Fatal("expected bad_pattern error when searching unclosed '[' / '(' in regex mode")
+	}
+
+	// With -F / --literal, "arr[0] = fn(a.b" succeeds and hits ONLY lit.txt (not wild.txt).
+	var out bytes.Buffer
+	cmdLit := newGrepCmd()
+	cmdLit.SetOut(&out)
+	cmdLit.SetContext(env.ctx)
+	if err := cmdLit.ParseFlags([]string{"-F"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := runGrep(cmdLit, "arr[0] = fn(a.b", tmpDir, "", false, 0, opts); err != nil {
+		t.Fatalf("grep -F failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "lit.txt") {
+		t.Fatalf("expected lit.txt match, got:\n%s", out.String())
+	}
+	if strings.Contains(out.String(), "wild.txt") {
+		t.Fatalf("literal dot matched wildcard in wild.txt:\n%s", out.String())
 	}
 }

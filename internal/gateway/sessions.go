@@ -7,7 +7,7 @@ import (
 
 // Session is a registered, authenticated client (bridge or daemon) sitting
 // behind a wss conn. SessionTable uses Role + Name + KeyHash to decide
-// whether a session is still authorized after a CredRegistry.Replace; if not,
+// whether a session is still authorized after a credential update; if not,
 // Revoke calls Close on the conn.
 type Session struct {
 	Role    string // "bridge" or "daemon"
@@ -16,8 +16,8 @@ type Session struct {
 	Conn    connIO
 }
 
-// SessionTable tracks live sessions so SIGHUP-driven revocation can close
-// the right conns without disturbing the rest.
+// SessionTable tracks live sessions so credential rotation or SIGHUP-driven
+// revocation can close invalidated connections without disturbing others.
 type SessionTable struct {
 	mu       sync.Mutex
 	next     int
@@ -42,35 +42,6 @@ func (st *SessionTable) Register(s *Session) (int, func()) {
 		delete(st.sessions, id)
 		st.mu.Unlock()
 	}
-}
-
-// ReplaceByRoleName drops any existing session matching s.Role + s.Name
-// before installing s. Returns the predecessor's conn (or nil), the new
-// session id, and the usual release function.
-//
-// The caller is responsible for closing the returned conn — typically
-// after sending a session_replaced error frame so the displaced peer
-// learns why it was severed (otherwise its supervisor would auto-reconnect
-// and trigger a kick-storm). See handleBridge in server.go.
-func (st *SessionTable) ReplaceByRoleName(s *Session) (replaced connIO, id int, release func()) {
-	st.mu.Lock()
-	for existingID, existing := range st.sessions {
-		if existing.Role == s.Role && existing.Name == s.Name {
-			replaced = existing.Conn
-			delete(st.sessions, existingID)
-			break
-		}
-	}
-	id = st.next
-	st.next++
-	st.sessions[id] = s
-	st.mu.Unlock()
-	release = func() {
-		st.mu.Lock()
-		delete(st.sessions, id)
-		st.mu.Unlock()
-	}
-	return
 }
 
 // Count returns the number of currently-registered sessions.

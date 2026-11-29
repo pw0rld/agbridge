@@ -47,7 +47,6 @@ func TestCertGenHumanOutput(t *testing.T) {
 	if !strings.Contains(string(stdout), gotPin) {
 		t.Errorf("stdout pin doesn't match on-disk pin %q", gotPin)
 	}
-	// pin.txt content must match the computed pin (newline-terminated)
 	pinBytes, _ := os.ReadFile(pinPath)
 	if strings.TrimSpace(string(pinBytes)) != gotPin {
 		t.Errorf("pin.txt content %q != computed pin %q", string(pinBytes), gotPin)
@@ -59,29 +58,42 @@ func TestCertGenJSONOutput(t *testing.T) {
 		t.Skip("binary test: skipping in -short mode")
 	}
 	bin := ensureBinary(t)
-	out := t.TempDir()
 
-	cmd := exec.Command(bin, "cert", "gen", "--cn", "ai.local", "--out", out, "--json")
-	stdout, err := cmd.Output()
-	if err != nil {
-		t.Fatalf("cert gen --json: %v", err)
-	}
-	var got map[string]string
-	if err := json.Unmarshal(stdout, &got); err != nil {
-		t.Fatalf("json decode: %v: %q", err, stdout)
-	}
-	for _, k := range []string{"cert", "key", "pin"} {
-		if got[k] == "" {
-			t.Errorf("missing %q in JSON output: %+v", k, got)
+	for _, prefixJSON := range []bool{false, true} {
+		out := t.TempDir()
+		var args []string
+		if prefixJSON {
+			args = []string{"--json", "cert", "gen", "--cn", "ai.local", "--out", out}
+		} else {
+			args = []string{"cert", "gen", "--cn", "ai.local", "--out", out, "--json"}
 		}
-	}
-	if !strings.HasPrefix(got["pin"], "sha256:") {
-		t.Errorf("pin format: %q", got["pin"])
-	}
-	// Verify the pin matches the actual on-disk cert.
-	certPEM, _ := os.ReadFile(got["cert"])
-	expected, _ := pki.PinFromCertPEM(certPEM)
-	if got["pin"] != expected {
-		t.Errorf("pin mismatch: cli %q vs computed %q", got["pin"], expected)
+		cmd := exec.Command(bin, args...)
+		stdout, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("cert gen (%v): %v", args, err)
+		}
+		var got map[string]any
+		if err := json.Unmarshal(stdout, &got); err != nil {
+			t.Fatalf("json decode: %v: %q", err, stdout)
+		}
+		if got["_schema"] != float64(1) {
+			t.Fatalf("missing _schema=1 in %+v", got)
+		}
+		for _, k := range []string{"cert", "key", "pin"} {
+			s, _ := got[k].(string)
+			if s == "" {
+				t.Errorf("missing %q in JSON output: %+v", k, got)
+			}
+		}
+		pinStr, _ := got["pin"].(string)
+		certStr, _ := got["cert"].(string)
+		if !strings.HasPrefix(pinStr, "sha256:") {
+			t.Errorf("pin format: %q", pinStr)
+		}
+		certPEM, _ := os.ReadFile(certStr)
+		expected, _ := pki.PinFromCertPEM(certPEM)
+		if pinStr != expected {
+			t.Errorf("pin mismatch: cli %q vs computed %q", pinStr, expected)
+		}
 	}
 }

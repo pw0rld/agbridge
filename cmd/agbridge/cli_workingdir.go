@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"path"
 
@@ -25,31 +24,40 @@ func resolveRemotePath(cwd, arg string) string {
 	return path.Clean(path.Join(cwd, arg))
 }
 
-// ensureWorkingDir returns the CLI's working directory, bootstrapping it
-// from the daemon's advertised default_working_dir on first use and
-// persisting it to state.json. A non-empty stored value never triggers a
-// network call.
+// ensureWorkingDir uses the selected daemon's saved directory or fetches
+// its advertised default on first use.
 func ensureWorkingDir(ctx context.Context, opts cliclient.Options) (string, error) {
 	p := stateJSONPath(g.stateDir)
 	st, err := state.LoadBridge(p)
 	if err != nil {
+		return "", cliError("state_unreadable", err.Error(), false)
+	}
+	if err := validateWorkingDirTarget(st, opts); err != nil {
 		return "", err
 	}
-	if st.WorkingDir != "" {
-		return st.WorkingDir, nil
+	if dir := st.WorkingDirectory(opts.Target); dir != "" {
+		return dir, nil
 	}
-	dwd, err := fetchDefaultWorkingDir(ctx, opts)
+	dir, err := fetchDefaultWorkingDir(ctx, opts)
 	if err != nil {
 		return "", err
 	}
-	if dwd == "" {
-		dwd = "/"
+	if dir == "" {
+		dir = "/"
 	}
-	st.WorkingDir = dwd
-	if err := state.SaveBridge(p, st); err != nil {
+	err = updateWorkingDir(opts, func(latest *state.BridgeState) {
+		// Prefer a directory saved by a concurrent cd while the lookup
+		// was in flight. Apply the fetched default only once.
+		if saved := latest.WorkingDirectory(opts.Target); saved != "" {
+			dir = saved
+			return
+		}
+		latest.SetWorkingDirectory(opts.Target, dir)
+	})
+	if err != nil {
 		return "", err
 	}
-	return dwd, nil
+	return dir, nil
 }
 
 // resolveArg resolves a user-supplied path argument against the working
@@ -67,34 +75,47 @@ func resolveArg(ctx context.Context, opts cliclient.Options, arg string) (string
 	return resolveRemotePath(cwd, arg), nil
 }
 
-// setWorkingDir persists an explicit working directory (used by `cd`).
-func setWorkingDir(dir string) error {
-	p := stateJSONPath(g.stateDir)
-	st, err := state.LoadBridge(p)
+func setWorkingDir(opts cliclient.Options, dir string) error {
+	return updateWorkingDir(opts, func(st *state.BridgeState) {
+		st.SetWorkingDirectory(opts.Target, dir)
+	})
+}
+
+func updateWorkingDir(opts cliclient.Options, update func(*state.BridgeState)) error {
+	err := state.UpdateBridge(stateJSONPath(g.stateDir), func(st *state.BridgeState) error {
+		if err := validateWorkingDirTarget(st, opts); err != nil {
+			return err
+		}
+		update(st)
+		return nil
+	})
 	if err != nil {
-		return err
+		var typed commandError
+		if errors.As(err, &typed) {
+			return err
+		}
+		return cliError("state_unwritable", err.Error(), false)
 	}
-	st.WorkingDir = dir
-	return state.SaveBridge(p, st)
+	return nil
+}
+
+func validateWorkingDirTarget(st *state.BridgeState, opts cliclient.Options) error {
+	rec, exists := st.KnownDaemons[opts.Target]
+	if !exists || st.APIKey != opts.APIKey || st.Gateway.URL != opts.GatewayURL ||
+		(opts.DaemonPubkey != "" && rec.Pubkey != opts.DaemonPubkey) {
+		return cliError("state_changed", "target enrollment changed during the call", false)
+	}
+	return nil
 }
 
 // fetchDefaultWorkingDir does one capabilities round-trip and returns the
 // daemon's advertised default_working_dir.
 func fetchDefaultWorkingDir(ctx context.Context, opts cliclient.Options) (string, error) {
-	res, err := cliclient.Invoke(ctx, opts, func(ctx context.Context, c *cliclient.Client) (any, error) {
-		return c.Router().CapabilitiesHandler(ctx, json.RawMessage("{}"))
+	caps, err := cliclient.Invoke(ctx, opts, func(ctx context.Context, c *cliclient.Client) (capabilities.Capabilities, error) {
+		return c.Capabilities(ctx)
 	})
 	if err != nil {
-		return "", err
-	}
-	rmap, ok := res.(map[string]any)
-	if !ok {
-		return "", errors.New("capabilities: unexpected shape")
-	}
-	meta, _ := rmap["_meta"].(map[string]any)
-	caps, ok := meta["capabilities"].(capabilities.Capabilities)
-	if !ok {
-		return "", errors.New("capabilities: missing snapshot")
+		return "", callError(err, true)
 	}
 	return caps.DefaultWorkingDir, nil
 }

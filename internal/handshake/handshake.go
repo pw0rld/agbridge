@@ -3,6 +3,7 @@
 package handshake
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 )
@@ -10,13 +11,31 @@ import (
 // Hello is the first message sent by bridge or daemon over a freshly
 // dialed WSS connection.
 type Hello struct {
-	Role         string // "bridge" | "daemon"
-	Name         string
-	Secret       string // API key (bridge) or registration token (daemon)
-	TargetDaemon string // bridge only; daemon leaves empty
+	Role             string // "bridge" | "daemon"
+	Name             string
+	Secret           string // API key (bridge) or registration token (daemon)
+	TargetDaemon     string // bridge only; daemon leaves empty
+	SessionLifecycle bool   // daemon only; supports bridge-session start/end notifications
+	StatusOnly       bool   `json:"status_only,omitempty"` // bridge only; read-only status probe without lease acquisition
+}
+
+// StatusInfo is the JSON payload returned inside FrameTypeHelloAck when a
+// bridge connects with StatusOnly=true.
+type StatusInfo struct {
+	Online        bool  `json:"online"`
+	Busy          bool  `json:"busy"`
+	LastPongAgeMs int64 `json:"last_pong_age_ms"`
 }
 
 var ErrHelloMalformed = errors.New("handshake: hello payload malformed")
+
+// SessionLifecycleV1 is the optional daemon Hello suffix and HelloAck payload
+// that negotiates scoped bridge sessions. Legacy Hello decoders ignore suffixes.
+const SessionLifecycleV1 = "session-lifecycle-v1"
+
+// StatusProbeV1 is the optional bridge Hello suffix negotiating a lightweight
+// status check that bypasses exclusive daemon lease acquisition.
+const StatusProbeV1 = "status-probe-v1"
 
 const (
 	maxStrU8  = 1 << 8
@@ -25,7 +44,7 @@ const (
 
 // Encode serializes Hello into:
 //
-//	role_len:1B | role:N | name_len:1B | name:N | secret_len:2B | secret:N | target_len:1B | target:N
+//	role_len:1B | role:N | name_len:1B | name:N | secret_len:2B | secret:N | target_len:1B | target:N [| suffix]
 func (h Hello) Encode() ([]byte, error) {
 	if len(h.Role) >= maxStrU8 || len(h.Name) >= maxStrU8 || len(h.TargetDaemon) >= maxStrU8 {
 		return nil, errors.New("handshake: role/name/target too long for 1-byte length prefix")
@@ -44,6 +63,11 @@ func (h Hello) Encode() ([]byte, error) {
 	buf = append(buf, h.Secret...)
 	buf = append(buf, byte(len(h.TargetDaemon)))
 	buf = append(buf, h.TargetDaemon...)
+	if h.Role == "daemon" && h.SessionLifecycle {
+		buf = append(buf, SessionLifecycleV1...)
+	} else if h.Role == "bridge" && h.StatusOnly {
+		buf = append(buf, StatusProbeV1...)
+	}
 	return buf, nil
 }
 
@@ -84,5 +108,8 @@ func DecodeHello(b []byte) (Hello, error) {
 	if h.TargetDaemon, err = read1(); err != nil {
 		return Hello{}, err
 	}
+	tail := b[off:]
+	h.SessionLifecycle = h.Role == "daemon" && bytes.Equal(tail, []byte(SessionLifecycleV1))
+	h.StatusOnly = h.Role == "bridge" && bytes.Equal(tail, []byte(StatusProbeV1))
 	return h, nil
 }

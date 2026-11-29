@@ -14,12 +14,15 @@ const ProtocolVersion uint8 = 1
 const (
 	maxReqIDLen   = 1 << 16
 	maxPayloadLen = 1 << 26 // 64 MB
+	// MaxFrameBytes bounds the WebSocket message before decoding a frame.
+	MaxFrameBytes = 8 + maxReqIDLen - 1 + maxPayloadLen
 )
 
 var (
 	ErrReqIDTooLong    = errors.New("proto: reqid exceeds 64 KB")
 	ErrPayloadTooLong  = errors.New("proto: payload exceeds 64 MB")
 	ErrShortFrame      = errors.New("proto: frame truncated")
+	ErrTrailingBytes   = errors.New("proto: trailing bytes after frame")
 	ErrVersionMismatch = errors.New("proto: protocol version mismatch")
 )
 
@@ -27,15 +30,20 @@ var (
 type FrameType uint8
 
 const (
-	FrameTypePing         FrameType = 1
-	FrameTypePong         FrameType = 2
-	FrameTypeError        FrameType = 3
-	FrameTypeHello        FrameType = 10
-	FrameTypeHelloAck     FrameType = 11
-	FrameTypeRoute        FrameType = 12
-	FrameTypeExecRequest  FrameType = 20
-	FrameTypeExecChunk    FrameType = 21
-	FrameTypeExecComplete FrameType = 22
+	FrameTypePing     FrameType = 1
+	FrameTypePong     FrameType = 2
+	FrameTypeError    FrameType = 3
+	FrameTypeHello    FrameType = 10
+	FrameTypeHelloAck FrameType = 11
+	FrameTypeRoute    FrameType = 12
+	// Session lifecycle frames are exchanged only by the gateway and a daemon
+	// that negotiated support. ReqID is the gateway's lease identifier.
+	FrameTypeSessionStart  FrameType = 13
+	FrameTypeSessionEnd    FrameType = 14
+	FrameTypeSessionEndAck FrameType = 15
+	FrameTypeExecRequest   FrameType = 20
+	FrameTypeExecChunk     FrameType = 21
+	FrameTypeExecComplete  FrameType = 22
 
 	FrameTypeFileReadRequest  FrameType = 30
 	FrameTypeFileWriteRequest FrameType = 31
@@ -95,7 +103,7 @@ type Frame struct {
 //
 // All multi-byte integers are big-endian.
 func (f Frame) Encode() ([]byte, error) {
-	if len(f.ReqID) > maxReqIDLen {
+	if len(f.ReqID) >= maxReqIDLen {
 		return nil, ErrReqIDTooLong
 	}
 	if len(f.Payload) > maxPayloadLen {
@@ -145,6 +153,9 @@ func Decode(b []byte) (Frame, error) {
 	}
 	if len(b) < off+plLen {
 		return Frame{}, ErrShortFrame
+	}
+	if len(b) != off+plLen {
+		return Frame{}, ErrTrailingBytes
 	}
 	f.Payload = make([]byte, plLen)
 	copy(f.Payload, b[off:off+plLen])
