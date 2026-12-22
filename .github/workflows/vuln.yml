@@ -3,6 +3,11 @@ name: vuln
 on:
   schedule:
     - cron: '0 3 * * 1'
+  push:
+    branches: [main, 'fix/**']
+    paths: ['go.mod', 'go.sum', '.github/workflows/vuln.yml']
+  pull_request:
+    paths: ['go.mod', 'go.sum', '.github/workflows/vuln.yml']
   workflow_dispatch:
 
 jobs:
@@ -26,8 +31,8 @@ jobs:
       - name: run govulncheck
         run: govulncheck ./...
 
-      - name: file issue on vulnerability
-        if: failure()
+      - name: file or update issue on vulnerability
+        if: failure() && github.event_name == 'schedule'
         env:
           GH_TOKEN: ${{ github.token }}
           SERVER: ${{ github.server_url }}
@@ -37,10 +42,16 @@ jobs:
           DATE="$(date +%Y-%m-%d)"
           URL="${SERVER}/${REPO}/actions/runs/${RUN_ID}"
           gh label create security --color d73a4a --description "Security vulnerability" --force 2>/dev/null || true
-          gh issue create \
-            --title "govulncheck: vulnerabilities detected ${DATE}" \
-            --label security \
-            --body "Weekly govulncheck failed. Inspect the run log: ${URL}" \
-          || gh issue create \
-            --title "govulncheck: vulnerabilities detected ${DATE}" \
-            --body "Weekly govulncheck failed. Inspect the run log: ${URL}"
+          EXISTING="$(gh issue list --state open --label security --search "govulncheck: vulnerabilities detected in:title" --json number --jq '.[0].number // empty' 2>/dev/null || true)"
+          if [ -n "${EXISTING}" ]; then
+            gh issue comment "${EXISTING}" \
+              --body "Weekly govulncheck still failing (${DATE}). Inspect the run log: ${URL}"
+          else
+            gh issue create \
+              --title "govulncheck: vulnerabilities detected ${DATE}" \
+              --label security \
+              --body "Weekly govulncheck failed. Inspect the run log: ${URL}" \
+            || gh issue create \
+              --title "govulncheck: vulnerabilities detected ${DATE}" \
+              --body "Weekly govulncheck failed. Inspect the run log: ${URL}"
+          fi
